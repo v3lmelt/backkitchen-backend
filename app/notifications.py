@@ -279,13 +279,14 @@ def _try_dispatch_webhook(
     # Enrich context with data we can look up here
     ctx.setdefault("album_title", album.title)
     resolved_track_id = track_id
-    if resolved_track_id is None and issue_id:
-        from app.models.issue import Issue
+    if issue_id:
+        from app.models.issue import Issue, issue_summary
 
         issue = db.get(Issue, issue_id)
         if issue:
-            resolved_track_id = issue.track_id
-            ctx.setdefault("issue_title", issue.title)
+            if resolved_track_id is None:
+                resolved_track_id = issue.track_id
+            ctx.setdefault("issue_title", issue_summary(issue))
 
     if resolved_track_id:
         from app.models.track import Track

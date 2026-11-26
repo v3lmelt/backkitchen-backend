@@ -542,3 +542,48 @@ def test_try_dispatch_composer_email_targets_all_verified_composers_except_actor
 
     assert len(background_tasks.tasks) == 1
     assert background_tasks.tasks[0].args[0] == "primary@example.com"
+
+
+def test_try_dispatch_webhook_uses_description_summary_for_untitled_issue(db_session, factory):
+    from app.models.issue import issue_summary
+
+    producer = factory.user(role="producer", username="producer")
+    mastering = factory.user(username="mastering")
+    reviewer = factory.user(username="reviewer")
+    submitter = factory.user(username="submitter")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter, reviewer], title="Album One")
+    track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=reviewer)
+    issue = factory.issue(track=track, author=reviewer, phase="peer", source_version_id=track.source_versions[-1].id)
+    issue.title = ""
+    issue.description = "\n  Lead vocal sibilance around the chorus feels noticeably harsh on headphones  \nMore details"
+    album.webhook_config = json.dumps({
+        "enabled": True,
+        "url": "https://hooks.example.com/feishu",
+        "events": ["new_issue", "new_comment"],
+        "type": "feishu",
+    })
+    db_session.commit()
+
+    expected = issue_summary(issue)
+    assert expected.endswith("…")
+    assert len(expected) <= 40
+
+    # Both when track_id is omitted and when track_id is supplied, context.issue_title uses issue_summary
+    for passed_track_id, event_type in [(None, "new_comment"), (track.id, "new_issue")]:
+        background_tasks = BackgroundTasks()
+        notifications._try_dispatch_webhook(
+            db_session,
+            background_tasks,
+            album.id,
+            event_type,
+            f"新问题：{expected}",
+            "Body",
+            passed_track_id,
+            issue.id,
+            [submitter.id],
+            webhook_context={"actor_name": reviewer.display_name},
+        )
+        assert len(background_tasks.tasks) == 1
+        payload = background_tasks.tasks[0].args[1]
+        assert payload["track_id"] == track.id
+        assert payload["context"]["issue_title"] == expected

@@ -58,7 +58,7 @@ class Issue(Base):
     master_delivery_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("master_deliveries.id"), nullable=True, index=True
     )
-    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False, default="")
     description: Mapped[str] = mapped_column(Text, nullable=False)
     severity: Mapped[IssueSeverity] = mapped_column(
         Enum(IssueSeverity, values_callable=lambda items: [item.value for item in items]),
@@ -121,3 +121,24 @@ class IssueMarker(Base):
 
     def __repr__(self) -> str:
         return f"<IssueMarker(id={self.id}, issue_id={self.issue_id}, type='{self.marker_type}', start={self.time_start})>"
+
+
+def issue_summary(issue: Issue, max_len: int = 40) -> str:
+    """Return a concise display summary for an issue.
+
+    Prefers ``issue.title.strip()`` when non-empty (legacy/titled issues);
+    otherwise uses the first non-empty line of ``issue.description.strip()``,
+    truncated cleanly to ``max_len`` characters with ``…`` when longer.
+    """
+    title = (issue.title or "").strip()
+    if title:
+        return title
+    description = (issue.description or "").strip()
+    first_line = next((line.strip() for line in description.splitlines() if line.strip()), "")
+    if max_len <= 0:
+        return ""
+    if len(first_line) <= max_len:
+        return first_line
+    if max_len == 1:
+        return "…"
+    return f"{first_line[: max_len - 1].rstrip()}…"

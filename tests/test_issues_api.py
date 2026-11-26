@@ -9,7 +9,8 @@ import pytest
 from sqlalchemy import func, select
 
 from app.models.comment import Comment
-from app.models.issue import Issue, IssuePhase, IssueStatus
+from app.models.edit_history import EditHistory
+from app.models.issue import Issue, IssueMarker, IssuePhase, IssueStatus, MarkerType, issue_summary
 from app.models.issue_audio import IssueAudio
 from app.models.notification import Notification
 from app.models.stage_assignment import StageAssignment
@@ -1655,3 +1656,681 @@ def test_submitter_cannot_see_internal_comments_after_issue_is_published(client,
     assert len(comment_payload) == 1
     assert comment_payload[0]["content"] == "Public note"
     assert comment_payload[0]["visibility"] == "public"
+
+
+# ── Phase 0: Optional issue title, issue_summary, and PATCH markers ──────────
+
+
+def test_issue_summary_helper_prefers_title_and_falls_back_to_description():
+    titled = SimpleNamespace(title="  Legacy vocal clash  ", description="Body line 1\nBody line 2")
+    assert issue_summary(titled) == "Legacy vocal clash"
+
+    multiline = SimpleNamespace(title="   ", description="\n\n  Intro clicks at 0:12  \nSecond line")
+    assert issue_summary(multiline) == "Intro clicks at 0:12"
+
+    exact_40 = "a" * 40
+    assert issue_summary(SimpleNamespace(title="", description=exact_40), max_len=40) == exact_40
+
+    over_40 = "This description line is definitely much longer than forty characters in total"
+    truncated = issue_summary(SimpleNamespace(title="", description=over_40), max_len=40)
+    assert len(truncated) <= 40
+    assert truncated.endswith("…")
+    assert not truncated[:-1].endswith(" ")
+
+    assert issue_summary(SimpleNamespace(title=None, description="  \n  ")) == ""
+
+
+def test_create_issue_without_title_json_and_multipart(client, factory, auth_headers):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer = factory.user(username="reviewer")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter, reviewer])
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="peer_review",
+        peer_reviewer=reviewer,
+    )
+
+    for json_payload in [
+        {"description": "Omitted title in JSON", "severity": "major"},
+        {"title": None, "description": "Null title in JSON", "severity": "minor"},
+        {"title": "   ", "description": "Whitespace title in JSON", "severity": "suggestion"},
+    ]:
+        resp = client.post(
+            f"/api/tracks/{track.id}/issues",
+            headers=auth_headers(reviewer),
+            json=json_payload,
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["title"] == ""
+        assert resp.json()["description"] == json_payload["description"]
+
+    for form_payload in [
+        {"description": "Omitted title in multipart", "severity": "major", "markers_json": "[]"},
+        {"title": "", "description": "Empty title in multipart", "severity": "major", "markers_json": "[]"},
+        {"title": "   ", "description": "Blank title in multipart", "severity": "major", "markers_json": "[]"},
+    ]:
+        resp = client.post(
+            f"/api/tracks/{track.id}/issues",
+            headers=auth_headers(reviewer),
+            data=form_payload,
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["title"] == ""
+        assert resp.json()["description"] == form_payload["description"]
+
+    # Listing and detail retrieval cleanly serialize empty title
+    listed = client.get(f"/api/tracks/{track.id}/issues", headers=auth_headers(reviewer))
+    assert listed.status_code == 200
+    assert len(listed.json()) == 6
+    assert all(item["title"] == "" for item in listed.json())
+
+    detail = client.get(f"/api/issues/{listed.json()[0]['id']}", headers=auth_headers(reviewer))
+    assert detail.status_code == 200
+    assert detail.json()["title"] == ""
+
+    # Description is still required (and title max_length=200 still enforced)
+    assert client.post(
+        f"/api/tracks/{track.id}/issues",
+        headers=auth_headers(reviewer),
+        json={"description": "   "},
+    ).status_code == 422
+    assert client.post(
+        f"/api/tracks/{track.id}/issues",
+        headers=auth_headers(reviewer),
+        json={"title": "x" * 201, "description": "Too long title"},
+    ).status_code == 422
+    assert client.post(
+        f"/api/tracks/{track.id}/issues",
+        headers=auth_headers(reviewer),
+        data={"title": "", "description": "   "},
+    ).status_code == 422
+    assert client.post(
+        f"/api/tracks/{track.id}/issues",
+        headers=auth_headers(reviewer),
+        data={"title": "x" * 201, "description": "Too long title"},
+    ).status_code == 422
+
+
+def test_untitled_issue_uses_description_summary_in_notifications_mentions_and_events(
+    client, db_session, factory, auth_headers
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer = factory.user(username="reviewer")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter, reviewer])
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="peer_review",
+        peer_reviewer=reviewer,
+    )
+
+    long_first_line = "副歌进入前的鼓组过门高频过刺并且左右声道相位略有偏移需要重新调整一下均衡器和压缩器的阈值参数"
+    assert len(long_first_line) > 40
+    description = f"\n  {long_first_line}\nSecond line mentioning @user:{producer.id}"
+    expected_summary = issue_summary(SimpleNamespace(title="", description=description))
+    assert len(expected_summary) <= 40
+    assert expected_summary.endswith("…")
+
+    create_resp = client.post(
+        f"/api/tracks/{track.id}/issues",
+        headers=auth_headers(reviewer),
+        json={"description": description, "severity": "major"},
+    )
+    assert create_resp.status_code == 201
+    issue_id = create_resp.json()["id"]
+    assert create_resp.json()["title"] == ""
+
+    new_issue_notifs = db_session.scalars(
+        select(Notification).where(
+            Notification.user_id == submitter.id,
+            Notification.type == "new_issue",
+            Notification.related_issue_id == issue_id,
+        )
+    ).all()
+    assert len(new_issue_notifs) == 1
+    assert new_issue_notifs[0].title == f"新问题：{expected_summary}"
+
+    mention_notifs = db_session.scalars(
+        select(Notification).where(
+            Notification.user_id == producer.id,
+            Notification.type == "user_mentioned",
+            Notification.related_issue_id == issue_id,
+        )
+    ).all()
+    assert len(mention_notifs) == 1
+    assert expected_summary in mention_notifs[0].body
+
+    created_event = db_session.scalars(
+        select(WorkflowEvent).where(
+            WorkflowEvent.track_id == track.id,
+            WorkflowEvent.event_type == "issue_created",
+        )
+    ).one()
+    assert json.loads(created_event.payload)["title"] == expected_summary
+
+    comment_resp = client.post(
+        f"/api/issues/{issue_id}/comments",
+        headers=auth_headers(submitter),
+        data={"content": f"Noted, looping @user:{producer.id}"},
+    )
+    assert comment_resp.status_code == 201
+    comment_notif = db_session.scalars(
+        select(Notification).where(
+            Notification.user_id == reviewer.id,
+            Notification.type == "new_comment",
+            Notification.related_issue_id == issue_id,
+        )
+    ).one()
+    assert expected_summary in comment_notif.body
+
+    resolve_resp = client.patch(
+        f"/api/issues/{issue_id}",
+        headers=auth_headers(submitter),
+        json={"status": "resolved", "status_note": f"Fixed, cc @user:{producer.id}"},
+    )
+    assert resolve_resp.status_code == 200
+    status_notif = db_session.scalars(
+        select(Notification).where(
+            Notification.user_id == reviewer.id,
+            Notification.type == "issue_status_changed",
+            Notification.related_issue_id == issue_id,
+        )
+    ).one()
+    assert status_notif.body == f"「{expected_summary}」被标记为 resolved"
+
+
+def test_legacy_titled_issue_preserves_title_and_allows_clearing_via_patch(
+    client, db_session, factory, auth_headers
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer = factory.user(username="reviewer")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter, reviewer])
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="peer_review",
+        peer_reviewer=reviewer,
+    )
+
+    create_resp = client.post(
+        f"/api/tracks/{track.id}/issues",
+        headers=auth_headers(reviewer),
+        json={
+            "title": "  Legacy vocal clash  ",
+            "description": "Original body line",
+            "severity": "major",
+        },
+    )
+    assert create_resp.status_code == 201
+    issue_id = create_resp.json()["id"]
+    assert create_resp.json()["title"] == "Legacy vocal clash"
+
+    new_notif = db_session.scalars(
+        select(Notification).where(
+            Notification.user_id == submitter.id,
+            Notification.type == "new_issue",
+            Notification.related_issue_id == issue_id,
+        )
+    ).one()
+    assert new_notif.title == "新问题：Legacy vocal clash"
+
+    # Editing description without passing title preserves legacy title
+    edit_desc = client.patch(
+        f"/api/issues/{issue_id}",
+        headers=auth_headers(reviewer),
+        json={"description": "Updated body line"},
+    )
+    assert edit_desc.status_code == 200
+    assert edit_desc.json()["title"] == "Legacy vocal clash"
+    assert edit_desc.json()["description"] == "Updated body line"
+
+    # Clearing title via whitespace normalizes to "" and logs summary fallback in event
+    clear_title = client.patch(
+        f"/api/issues/{issue_id}",
+        headers=auth_headers(reviewer),
+        json={"title": "   "},
+    )
+    assert clear_title.status_code == 200
+    assert clear_title.json()["title"] == ""
+
+    latest_event = db_session.scalars(
+        select(WorkflowEvent)
+        .where(WorkflowEvent.track_id == track.id, WorkflowEvent.event_type == "issue_updated")
+        .order_by(WorkflowEvent.id.desc())
+    ).first()
+    assert json.loads(latest_event.payload)["title"] == "Updated body line"
+
+    # Re-setting and clearing via null and multipart form without title
+    assert client.patch(
+        f"/api/issues/{issue_id}",
+        headers=auth_headers(reviewer),
+        json={"title": "Temporary title"},
+    ).json()["title"] == "Temporary title"
+    assert client.patch(
+        f"/api/issues/{issue_id}",
+        headers=auth_headers(reviewer),
+        json={"title": None},
+    ).json()["title"] == ""
+
+    form_edit = client.patch(
+        f"/api/issues/{issue_id}",
+        headers=auth_headers(reviewer),
+        data={"description": "Form updated description"},
+    )
+    assert form_edit.status_code == 200
+    assert form_edit.json()["title"] == ""
+    assert form_edit.json()["description"] == "Form updated description"
+
+    # Reject empty description on PATCH (JSON and multipart)
+    assert client.patch(
+        f"/api/issues/{issue_id}",
+        headers=auth_headers(reviewer),
+        json={"description": "   "},
+    ).status_code == 422
+    assert client.patch(
+        f"/api/issues/{issue_id}",
+        headers=auth_headers(reviewer),
+        data={"description": "   "},
+    ).status_code == 422
+
+
+def test_patch_issue_replaces_markers_json_and_multipart_with_history_and_ws(
+    client, db_session, factory, auth_headers, monkeypatch
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer = factory.user(username="reviewer")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter, reviewer])
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="peer_review",
+        peer_reviewer=reviewer,
+    )
+    issue = factory.issue(
+        track=track,
+        author=reviewer,
+        phase=IssuePhase.PEER,
+        source_version_id=track.source_versions[-1].id,
+    )
+    old_marker_ids = [m.id for m in issue.markers]
+    assert len(old_marker_ids) == 1
+
+    ws_messages: list[tuple[int, dict]] = []
+
+    async def capture_broadcast(track_id: int, message: dict) -> None:
+        ws_messages.append((track_id, message))
+
+    monkeypatch.setattr("app.realtime.track_manager.broadcast", capture_broadcast)
+
+    # JSON PATCH replacing with mixed point (stray time_end normalized to None) + range
+    json_resp = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(reviewer),
+        json={
+            "markers": [
+                {"marker_type": "point", "time_start": 2.5, "time_end": 9.9},
+                {"marker_type": "range", "time_start": 10.0, "time_end": 25.5},
+            ],
+        },
+    )
+    assert json_resp.status_code == 200, json_resp.text
+    markers = json_resp.json()["markers"]
+    assert len(markers) == 2
+    assert markers[0]["marker_type"] == "point"
+    assert markers[0]["time_start"] == 2.5
+    assert markers[0]["time_end"] is None
+    assert markers[1]["marker_type"] == "range"
+    assert markers[1]["time_start"] == 10.0
+    assert markers[1]["time_end"] == 25.5
+
+    db_session.expire_all()
+    db_markers = db_session.scalars(
+        select(IssueMarker).where(IssueMarker.issue_id == issue.id).order_by(IssueMarker.id)
+    ).all()
+    assert [(m.marker_type, m.time_start, m.time_end) for m in db_markers] == [
+        (MarkerType.POINT, 2.5, None),
+        (MarkerType.RANGE, 10.0, 25.5),
+    ]
+
+    histories = db_session.scalars(
+        select(EditHistory)
+        .where(EditHistory.entity_type == "issue", EditHistory.entity_id == issue.id)
+        .order_by(EditHistory.id)
+    ).all()
+    assert len(histories) == 1
+    assert histories[0].edited_by_id == reviewer.id
+    old_payload = json.loads(histories[0].old_content)
+    assert old_payload["markers"] == [{"marker_type": "point", "time_start": 12.3, "time_end": None}]
+    assert old_payload["summary"] == issue.title
+
+    assert len(ws_messages) == 1
+    assert ws_messages[0][0] == track.id
+    assert ws_messages[0][1]["type"] == "track_updated"
+    assert ws_messages[0][1]["issue_id"] == issue.id
+    assert ws_messages[0][1]["markers"] == markers
+
+    # Multipart PATCH replacing markers via markers_json
+    ws_messages.clear()
+    form_resp = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(reviewer),
+        data={
+            "markers_json": json.dumps([
+                {"marker_type": "range", "time_start": 1.0, "time_end": 4.5},
+                {"marker_type": "point", "time_start": 8.0},
+            ]),
+        },
+    )
+    assert form_resp.status_code == 200, form_resp.text
+    form_markers = form_resp.json()["markers"]
+    assert [(m["marker_type"], m["time_start"], m["time_end"]) for m in form_markers] == [
+        ("range", 1.0, 4.5),
+        ("point", 8.0, None),
+    ]
+    assert len(ws_messages) == 1
+    assert ws_messages[0][1]["markers"] == form_markers
+
+    db_session.expire_all()
+    histories = db_session.scalars(
+        select(EditHistory)
+        .where(EditHistory.entity_type == "issue", EditHistory.entity_id == issue.id)
+        .order_by(EditHistory.id)
+    ).all()
+    assert len(histories) == 2
+    assert json.loads(histories[1].old_content)["markers"] == [
+        {"marker_type": "point", "time_start": 2.5, "time_end": None},
+        {"marker_type": "range", "time_start": 10.0, "time_end": 25.5},
+    ]
+
+
+def test_patch_issue_clears_markers_json_and_multipart(client, db_session, factory, auth_headers, monkeypatch):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer = factory.user(username="reviewer")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter, reviewer])
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="peer_review",
+        peer_reviewer=reviewer,
+    )
+    issue = factory.issue(
+        track=track,
+        author=reviewer,
+        phase=IssuePhase.PEER,
+        source_version_id=track.source_versions[-1].id,
+    )
+
+    ws_messages: list[dict] = []
+
+    async def capture_broadcast(_track_id: int, message: dict) -> None:
+        ws_messages.append(message)
+
+    monkeypatch.setattr("app.realtime.track_manager.broadcast", capture_broadcast)
+
+    clear_json = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(reviewer),
+        json={"markers": []},
+    )
+    assert clear_json.status_code == 200
+    assert clear_json.json()["markers"] == []
+    assert db_session.scalars(select(IssueMarker).where(IssueMarker.issue_id == issue.id)).all() == []
+    assert ws_messages[-1]["markers"] == []
+
+    # Re-add a marker and clear via multipart markers_json="[]"
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(reviewer),
+        json={"markers": [{"marker_type": "point", "time_start": 5.0}]},
+    ).status_code == 200
+
+    clear_form = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(reviewer),
+        data={"markers_json": "[]"},
+    )
+    assert clear_form.status_code == 200
+    assert clear_form.json()["markers"] == []
+    assert db_session.scalars(select(IssueMarker).where(IssueMarker.issue_id == issue.id)).all() == []
+
+
+def test_patch_issue_omitting_or_null_markers_preserves_existing(client, db_session, factory, auth_headers):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer = factory.user(username="reviewer")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter, reviewer])
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="peer_review",
+        peer_reviewer=reviewer,
+    )
+    issue = factory.issue(
+        track=track,
+        author=reviewer,
+        phase=IssuePhase.PEER,
+        source_version_id=track.source_versions[-1].id,
+        marker_type=MarkerType.RANGE,
+    )
+    original_marker_id = issue.markers[0].id
+
+    for method_kwargs in [
+        {"json": {"description": "Edit without markers key"}},
+        {"json": {"markers": None, "severity": "minor"}},
+        {"data": {"description": "Form edit without markers_json"}},
+    ]:
+        resp = client.patch(
+            f"/api/issues/{issue.id}",
+            headers=auth_headers(reviewer),
+            **method_kwargs,
+        )
+        assert resp.status_code == 200, resp.text
+        assert len(resp.json()["markers"]) == 1
+        assert resp.json()["markers"][0]["id"] == original_marker_id
+        assert resp.json()["markers"][0]["marker_type"] == "range"
+        assert resp.json()["markers"][0]["time_start"] == 12.3
+        assert resp.json()["markers"][0]["time_end"] == 18.0
+
+    histories = db_session.scalars(
+        select(EditHistory).where(EditHistory.entity_type == "issue", EditHistory.entity_id == issue.id)
+    ).all()
+    assert all("markers" not in json.loads(h.old_content) for h in histories)
+
+
+def test_patch_and_post_reject_invalid_markers_without_mutating_existing(client, db_session, factory, auth_headers):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer = factory.user(username="reviewer")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter, reviewer])
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="peer_review",
+        peer_reviewer=reviewer,
+    )
+
+    # POST normalizes point marker's time_end to None
+    post_point = client.post(
+        f"/api/tracks/{track.id}/issues",
+        headers=auth_headers(reviewer),
+        json={
+            "description": "Point marker normalization check",
+            "markers": [{"marker_type": "point", "time_start": 3.0, "time_end": 7.0}],
+        },
+    )
+    assert post_point.status_code == 201
+    assert post_point.json()["markers"][0]["time_end"] is None
+
+    # POST rejects invalid ranges and negative time_start
+    for bad_marker in [
+        {"marker_type": "range", "time_start": 5.0},
+        {"marker_type": "range", "time_start": 5.0, "time_end": 5.0},
+        {"marker_type": "range", "time_start": 5.0, "time_end": 2.0},
+        {"marker_type": "point", "time_start": -1.0},
+    ]:
+        assert client.post(
+            f"/api/tracks/{track.id}/issues",
+            headers=auth_headers(reviewer),
+            json={"description": "Bad marker", "markers": [bad_marker]},
+        ).status_code == 422
+
+    issue = factory.issue(
+        track=track,
+        author=reviewer,
+        phase=IssuePhase.PEER,
+        source_version_id=track.source_versions[-1].id,
+    )
+    original_marker_id = issue.markers[0].id
+
+    # PATCH JSON rejections
+    for bad_marker in [
+        {"marker_type": "range", "time_start": 5.0},
+        {"marker_type": "range", "time_start": 5.0, "time_end": 5.0},
+        {"marker_type": "range", "time_start": 10.0, "time_end": 4.0},
+        {"marker_type": "point", "time_start": -0.5},
+    ]:
+        resp = client.patch(
+            f"/api/issues/{issue.id}",
+            headers=auth_headers(reviewer),
+            json={"markers": [bad_marker]},
+        )
+        assert resp.status_code == 422
+
+    # PATCH multipart rejections
+    for bad_markers_json in [
+        "{not-json",
+        '{"marker_type": "point", "time_start": 1.0}',
+        json.dumps([{"marker_type": "range", "time_start": 8.0, "time_end": 2.0}]),
+    ]:
+        resp = client.patch(
+            f"/api/issues/{issue.id}",
+            headers=auth_headers(reviewer),
+            data={"markers_json": bad_markers_json},
+        )
+        assert resp.status_code == 422
+
+    db_session.expire_all()
+    remaining = db_session.scalars(select(IssueMarker).where(IssueMarker.issue_id == issue.id)).all()
+    assert [m.id for m in remaining] == [original_marker_id]
+    assert db_session.scalars(
+        select(EditHistory).where(EditHistory.entity_type == "issue", EditHistory.entity_id == issue.id)
+    ).all() == []
+
+
+def test_patch_issue_rejects_unauthorized_marker_edit(client, db_session, factory, auth_headers):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer = factory.user(username="reviewer")
+    outsider = factory.user(username="outsider")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter, reviewer])
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="peer_review",
+        peer_reviewer=reviewer,
+    )
+    issue = factory.issue(
+        track=track,
+        author=reviewer,
+        phase=IssuePhase.PEER,
+        source_version_id=track.source_versions[-1].id,
+    )
+    original_marker_id = issue.markers[0].id
+
+    # Outsider cannot edit markers
+    outsider_resp = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(outsider),
+        json={"markers": [{"marker_type": "point", "time_start": 1.0}]},
+    )
+    assert outsider_resp.status_code == 403
+
+    # Submitter (composer) cannot edit reviewer's markers or wipe them
+    submitter_resp = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        json={"markers": []},
+    )
+    assert submitter_resp.status_code == 403
+
+    submitter_form_resp = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        data={"markers_json": "[]"},
+    )
+    assert submitter_form_resp.status_code == 403
+
+    db_session.expire_all()
+    remaining = db_session.scalars(select(IssueMarker).where(IssueMarker.issue_id == issue.id)).all()
+    assert [m.id for m in remaining] == [original_marker_id]
+
+    # Submitter can still update status normally
+    resolve_resp = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        json={"status": "resolved"},
+    )
+    assert resolve_resp.status_code == 200
+    assert resolve_resp.json()["status"] == IssueStatus.RESOLVED.value
+
+    # Unassigned producer on a peer_review issue cannot overwrite peer markers
+    unassigned_producer_resp = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(producer),
+        json={"markers": [{"marker_type": "range", "time_start": 4.0, "time_end": 9.0}]},
+    )
+    assert unassigned_producer_resp.status_code == 403
+
+    # Issue author (reviewer) is allowed to edit markers
+    reviewer_resp = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(reviewer),
+        json={"markers": [{"marker_type": "range", "time_start": 4.0, "time_end": 9.0}]},
+    )
+    assert reviewer_resp.status_code == 200
+    assert len(reviewer_resp.json()["markers"]) == 1
+    assert reviewer_resp.json()["markers"][0]["marker_type"] == "range"
+
+
+def test_patch_hidden_issue_markers_omits_marker_payload_from_track_ws_broadcast(
+    client, db_session, factory, auth_headers, monkeypatch
+):
+    track, _submitter, reviewers = _setup_review_track(db_session, factory, reviewer_count=2)
+    issue = factory.issue(
+        track=track,
+        author=reviewers[0],
+        phase=IssuePhase.PEER,
+        status=IssueStatus.PENDING_DISCUSSION,
+        source_version_id=track.source_versions[-1].id,
+    )
+
+    ws_messages: list[dict] = []
+
+    async def capture_broadcast(_track_id: int, message: dict) -> None:
+        ws_messages.append(message)
+
+    monkeypatch.setattr("app.realtime.track_manager.broadcast", capture_broadcast)
+
+    resp = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(reviewers[0]),
+        json={"markers": [{"marker_type": "point", "time_start": 6.0}]},
+    )
+    assert resp.status_code == 200
+    assert len(resp.json()["markers"]) == 1
+    assert len(ws_messages) == 1
+    assert ws_messages[0] == {"type": "track_updated", "track_id": track.id}

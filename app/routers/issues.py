@@ -1,3 +1,5 @@
+import json
+import math
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,7 +24,7 @@ from app.models.comment_image import CommentImage
 from app.models.issue_audio import IssueAudio
 from app.models.issue_image import IssueImage
 from app.services.audio import extract_audio_metadata
-from app.models.issue import Issue, IssueMarker, IssuePhase, IssueStatus, MarkerType
+from app.models.issue import Issue, IssueMarker, IssuePhase, IssueSeverity, IssueStatus, MarkerType, issue_summary
 from app.models.master_delivery import MasterDelivery
 from app.models.stage_assignment import StageAssignment
 from app.models.track import Track
@@ -30,7 +32,8 @@ from app.models.user import User
 from app.notifications import notify
 from app.realtime import broadcast_track_updated
 from app.schemas.schemas import (
-    CommentRead, CommentUpdate, EditHistoryRead, IssueBatchUpdate, IssueCreate, IssueDetail, IssueRead, IssueUpdate,
+    CommentRead, CommentUpdate, EditHistoryRead, IssueBatchUpdate, IssueCreate, IssueDetail,
+    IssueMarkerCreate, IssueRead, IssueUpdate,
     PresignedCommentAudioResponse, PresignedUploadResponse, RequestCommentAudioUploadParams,
 )
 from app.security import get_current_user, get_current_user_optional, get_user_from_token_param
@@ -272,6 +275,100 @@ def _ensure_issue_update_permission(issue: Issue, track: Track, album: Album, us
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You do not have permission to update this issue.")
 
 
+def _ensure_issue_content_edit_permission(
+    issue: Issue, track: Track, album: Album, user: User, db: Session
+) -> None:
+    reviewer_ids = _phase_reviewer_ids(issue, track, album, db)
+    if user.id == issue.author_id or user.id in reviewer_ids:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="You do not have permission to edit this issue's content or markers.",
+    )
+
+
+def _parse_markers_json(markers_json: str) -> list[IssueMarkerCreate]:
+    try:
+        markers_raw = json.loads(markers_json)
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid markers JSON.",
+        )
+
+    if not isinstance(markers_raw, list):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="markers must be a JSON array.",
+        )
+
+    parsed: list[IssueMarkerCreate] = []
+    for item in markers_raw:
+        if not isinstance(item, dict):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid marker data.",
+            )
+        try:
+            parsed.append(IssueMarkerCreate.model_validate(item))
+        except ValidationError:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Invalid marker data.",
+            )
+    return parsed
+
+
+def _validate_and_normalize_markers(markers: list[IssueMarkerCreate]) -> list[IssueMarkerCreate]:
+    normalized: list[IssueMarkerCreate] = []
+    for marker in markers:
+        if not math.isfinite(marker.time_start) or marker.time_start < 0:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="time_start must be a non-negative finite number.",
+            )
+        if marker.marker_type == MarkerType.RANGE:
+            if marker.time_end is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="time_end is required for range markers.",
+                )
+            if not math.isfinite(marker.time_end) or marker.time_end <= marker.time_start:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="time_end must be greater than time_start.",
+                )
+            normalized.append(
+                IssueMarkerCreate(
+                    marker_type=MarkerType.RANGE,
+                    time_start=marker.time_start,
+                    time_end=marker.time_end,
+                )
+            )
+        else:
+            normalized.append(
+                IssueMarkerCreate(
+                    marker_type=MarkerType.POINT,
+                    time_start=marker.time_start,
+                    time_end=None,
+                )
+            )
+    return normalized
+
+
+def _serialize_marker_snapshot(
+    markers: list[IssueMarker] | list[IssueMarkerCreate],
+) -> list[dict[str, object]]:
+    return [
+        {
+            "marker_type": m.marker_type.value if isinstance(m.marker_type, MarkerType) else str(m.marker_type),
+            "time_start": m.time_start,
+            "time_end": m.time_end,
+        }
+        for m in markers
+    ]
+
+
 def _validate_status_transition(
     issue: Issue,
     new_status: IssueStatus,
@@ -392,15 +489,10 @@ async def create_issue(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> IssueRead:
-    import json as _json
-
-    from app.schemas.schemas import IssueMarkerCreate
-    from app.models.issue import IssueSeverity as _IssueSeverity
-
     issue_title: str
     issue_description: str
     issue_phase: str | None
-    severity_enum: _IssueSeverity
+    severity_enum: IssueSeverity
     parsed_markers: list[IssueMarkerCreate]
     issue_visibility: str = "public"
     visibility_provided = False
@@ -431,7 +523,7 @@ async def create_issue(
         severity_enum = payload.severity
         parsed_markers = payload.markers
         issue_visibility = payload.visibility
-        visibility_provided = "visibility" in raw_json
+        visibility_provided = isinstance(raw_json, dict) and "visibility" in raw_json
     else:
         form = await request.form()
         title = str(form.get("title") or "").strip()
@@ -441,10 +533,15 @@ async def create_issue(
         visibility = str(form.get("visibility") or "public").strip() or "public"
         markers_json = str(form.get("markers_json") or "[]")
 
-        if not title or not description:
+        if len(title) > 200:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="title and description are required.",
+                detail="title must be at most 200 characters.",
+            )
+        if not description:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="description is required.",
             )
         issue_title = title
         issue_description = description
@@ -459,23 +556,10 @@ async def create_issue(
         audio_object_keys = str(raw_audio_keys) if raw_audio_keys is not None else None
         audio_original_filenames = str(raw_audio_names) if raw_audio_names is not None else None
 
-        try:
-            markers_raw = _json.loads(markers_json)
-        except (ValueError, TypeError):
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid markers JSON.")
-
-        if not isinstance(markers_raw, list):
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="markers must be a JSON array.")
-
-        parsed_markers = []
-        for m in markers_raw:
-            try:
-                parsed_markers.append(IssueMarkerCreate(**m))
-            except Exception:
-                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid marker data.")
+        parsed_markers = _parse_markers_json(markers_json)
 
         try:
-            severity_enum = _IssueSeverity(severity)
+            severity_enum = IssueSeverity(severity)
         except ValueError:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Invalid severity: {severity}")
 
@@ -522,17 +606,7 @@ async def create_issue(
         else IssueStatus.OPEN
     )
 
-    for m in parsed_markers:
-        if m.marker_type == MarkerType.RANGE and m.time_end is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="time_end is required for range markers.",
-            )
-        if m.time_end is not None and m.time_end <= m.time_start:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="time_end must be greater than time_start.",
-            )
+    parsed_markers = _validate_and_normalize_markers(parsed_markers)
 
     # Parse R2 audio keys if provided. Scope them to this issue's track so a
     # user who participates in multiple albums cannot attach audio belonging
@@ -650,17 +724,18 @@ async def create_issue(
             await stream_upload(img_file, dest, MAX_IMAGE_UPLOAD_SIZE)
             db.add(IssueImage(issue_id=issue.id, file_path=file_path))
 
+    summary = issue_summary(issue)
     log_track_event(
         db,
         track,
         current_user,
         "issue_created",
-        payload={"phase": effective_phase, "title": issue_title, "issue_id": issue.id},
+        payload={"phase": effective_phase, "title": summary, "issue_id": issue.id},
     )
     notify_ids = track_composer_actor_ids_for_notify(track, album, db, skip_user_id=current_user.id)
     notify_ids = _visible_issue_notification_user_ids(db, issue, track, notify_ids)
     if notify_ids and not _is_submitter_hidden_issue_status(issue.status):
-        notify(db, notify_ids, "new_issue", f"新问题：{issue.title}",
+        notify(db, notify_ids, "new_issue", f"新问题：{summary}",
                f"「{track.title}」上有新的审核问题",
                related_track_id=track.id, related_issue_id=issue.id,
                background_tasks=background_tasks, album_id=track.album_id,
@@ -677,7 +752,7 @@ async def create_issue(
             context=mention_context,
         ),
         title="有人提到了你",
-        body=f"「{track.title}」的问题「{issue.title}」中提到了你",
+        body=f"「{track.title}」的问题「{summary}」中提到了你",
         track=track,
         issue=issue,
         background_tasks=background_tasks,
@@ -769,17 +844,20 @@ async def update_issue(
     current_user: User = Depends(get_current_user),
 ) -> IssueDetail:
     status_field: Optional[str] = None
-    title: Optional[str] = None
+    title_provided = False
+    title: str = ""
     description: Optional[str] = None
     severity: Optional[str] = None
     status_note: Optional[str] = None
+    raw_markers: Optional[list[IssueMarkerCreate]] = None
     images: list[UploadFile] = []
     audios: list[UploadFile] = []
 
     content_type = (request.headers.get("content-type") or "").lower()
     if content_type.startswith("application/json"):
         try:
-            payload = IssueUpdate.model_validate(await request.json())
+            raw_json = await request.json()
+            payload = IssueUpdate.model_validate(raw_json)
         except ValidationError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -792,10 +870,13 @@ async def update_issue(
             )
 
         status_field = payload.status.value if payload.status is not None else None
-        title = payload.title
+        if "title" in payload.model_fields_set:
+            title_provided = True
+            title = (payload.title or "").strip()
         description = payload.description
         severity = payload.severity.value if payload.severity is not None else None
         status_note = payload.status_note
+        raw_markers = payload.markers
     else:
         form = await request.form()
         raw_status = form.get("status")
@@ -803,16 +884,36 @@ async def update_issue(
         raw_description = form.get("description")
         raw_severity = form.get("severity")
         raw_status_note = form.get("status_note")
+        raw_markers_json = form.get("markers_json")
 
         status_field = str(raw_status).strip() if raw_status is not None else None
-        title = str(raw_title) if raw_title is not None else None
-        description = str(raw_description) if raw_description is not None else None
+        if raw_title is not None:
+            title_provided = True
+            title = str(raw_title).strip()
+            if len(title) > 200:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="title must be at most 200 characters.",
+                )
+        if raw_description is not None:
+            description = str(raw_description)
+            if not description.strip():
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="description must not be empty.",
+                )
         severity = str(raw_severity).strip() if raw_severity is not None else None
         status_note = str(raw_status_note) if raw_status_note is not None else None
+        if raw_markers_json is not None:
+            raw_markers = _parse_markers_json(str(raw_markers_json))
         images = [item for item in form.getlist("images") if isinstance(item, StarletteUploadFile)]
         audios = [item for item in form.getlist("audios") if isinstance(item, StarletteUploadFile)]
 
-    issue = db.get(Issue, issue_id)
+    issue = db.scalar(
+        select(Issue)
+        .where(Issue.id == issue_id)
+        .options(selectinload(Issue.markers))
+    )
     if issue is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Issue not found.")
     track = db.get(Track, issue.track_id)
@@ -821,6 +922,12 @@ async def update_issue(
     album = ensure_track_visibility(track, current_user, db)
     _ensure_issue_visible_to_user(issue, track, current_user)
     _ensure_issue_update_permission(issue, track, album, current_user, db)
+    if title_provided or description is not None or bool(severity) or raw_markers is not None:
+        _ensure_issue_content_edit_permission(issue, track, album, current_user, db)
+
+    normalized_markers: Optional[list[IssueMarkerCreate]] = (
+        _validate_and_normalize_markers(raw_markers) if raw_markers is not None else None
+    )
 
     # Filter out sentinel empty UploadFile entries (no real file selected)
     images = [f for f in images if f.filename]
@@ -857,27 +964,64 @@ async def update_issue(
     new_severity_enum = None
     if severity:
         try:
-            from app.models.issue import IssueSeverity
             new_severity_enum = IssueSeverity(severity)
         except ValueError:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Invalid severity: {severity}")
 
     old_status = issue.status
+    old_title = issue.title
+    old_description = issue.description
+    old_severity = issue.severity
+    old_summary = issue_summary(issue)
+    old_markers = _serialize_marker_snapshot(issue.markers)
+
     update_data: dict = {}
+    edit_history_old: dict = {}
     if new_status_enum is not None:
         issue.status = new_status_enum
         update_data["status"] = new_status_enum
-    if title is not None:
+    if title_provided:
+        if title != old_title:
+            edit_history_old["title"] = old_title
         issue.title = title
         update_data["title"] = title
     if description is not None:
+        if description != old_description:
+            edit_history_old["description"] = old_description
         issue.description = description
         update_data["description"] = description
     if new_severity_enum is not None:
+        if new_severity_enum != old_severity:
+            edit_history_old["severity"] = old_severity.value
         issue.severity = new_severity_enum
         update_data["severity"] = new_severity_enum
+    if normalized_markers is not None:
+        new_markers = _serialize_marker_snapshot(normalized_markers)
+        if new_markers != old_markers:
+            edit_history_old["markers"] = old_markers
+            issue.markers.clear()
+            db.flush()
+            issue.markers.extend(
+                IssueMarker(
+                    marker_type=m.marker_type,
+                    time_start=m.time_start,
+                    time_end=m.time_end,
+                )
+                for m in normalized_markers
+            )
+        update_data["markers"] = new_markers
+
+    if edit_history_old:
+        edit_history_old["summary"] = old_summary
+        db.add(EditHistory(
+            entity_type="issue",
+            entity_id=issue.id,
+            old_content=json.dumps(edit_history_old, ensure_ascii=False),
+            edited_by_id=current_user.id,
+        ))
 
     new_status = issue.status
+    summary = issue_summary(issue)
     effective_note = (status_note or "").strip()
     status_note_comment: Comment | None = None
     if (effective_note or images or audios) and old_status != new_status:
@@ -918,7 +1062,7 @@ async def update_issue(
         track = db.get(Track, issue.track_id)
         notify_ids = _visible_issue_notification_user_ids(db, issue, track, [issue.author_id])
         notify(db, notify_ids, "issue_status_changed", "问题状态已更新",
-               f"「{issue.title}」被标记为 {new_status.value}",
+               f"「{summary}」被标记为 {new_status.value}",
                related_track_id=track.id if track else None,
                related_issue_id=issue.id,
                background_tasks=background_tasks, album_id=track.album_id if track else None,
@@ -935,7 +1079,7 @@ async def update_issue(
                 track_composer_actor_ids_for_notify(track, album, db, skip_user_id=current_user.id),
             ),
             "new_issue",
-            f"新问题：{issue.title}",
+            f"新问题：{summary}",
             f"「{track.title}」上有新的审核问题",
             related_track_id=track.id,
             related_issue_id=issue.id,
@@ -957,7 +1101,7 @@ async def update_issue(
                 context=_mention_context_for_visibility(note_visibility),
             ),
             title="有人提到了你",
-            body=f"「{track.title}」的问题「{issue.title}」状态备注中提到了你",
+            body=f"「{track.title}」的问题「{summary}」状态备注中提到了你",
             track=track,
             issue=issue,
             background_tasks=background_tasks,
@@ -968,12 +1112,24 @@ async def update_issue(
         track,
         current_user,
         "issue_updated",
-        payload={"issue_id": issue.id, **update_data},
+        payload={"issue_id": issue.id, **update_data, "title": summary},
     )
     db.commit()
     db.refresh(issue)
-    broadcast_track_updated(background_tasks, track.id)
-    return build_issue_detail_for_user(issue, track, current_user, db)
+    issue_detail = build_issue_detail_for_user(issue, track, current_user, db)
+    ws_extra: dict | None = None
+    issue_is_public_to_track_subscribers = (
+        not _is_submitter_hidden_issue_status(issue.status)
+        and not issue_phase_requires_mastering_participant(issue.phase, album)
+        and issue.master_delivery_id is None
+    )
+    if normalized_markers is not None and issue_is_public_to_track_subscribers:
+        ws_extra = {
+            "issue_id": issue.id,
+            "markers": [m.model_dump(mode="json") for m in issue_detail.markers],
+        }
+    broadcast_track_updated(background_tasks, track.id, extra=ws_extra)
+    return issue_detail
 
 
 @router.post(
@@ -1096,9 +1252,10 @@ async def add_comment(
         participant_ids.extend(track_composer_actor_ids_for_notify(track, album, db, skip_user_id=current_user.id))
     notify_ids = [uid for uid in dict.fromkeys(participant_ids) if uid != current_user.id]
     notify_ids = _visible_issue_notification_user_ids(db, issue, track, notify_ids)
+    summary = issue_summary(issue)
     if notify_ids:
         notify(db, notify_ids, "new_comment", "新评论",
-               f"「{track.title}」的问题「{issue.title}」有新评论",
+               f"「{track.title}」的问题「{summary}」有新评论",
                related_track_id=track.id, related_issue_id=issue.id,
                background_tasks=background_tasks, album_id=track.album_id,
                webhook_context={"actor_id": current_user.id, "actor_name": current_user.display_name})
@@ -1113,7 +1270,7 @@ async def add_comment(
             context=_mention_context_for_visibility(comment_visibility),
         ),
         title="有人提到了你",
-        body=f"「{track.title}」的问题「{issue.title}」评论中提到了你",
+        body=f"「{track.title}」的问题「{summary}」评论中提到了你",
         track=track,
         issue=issue,
         background_tasks=background_tasks,
@@ -1228,7 +1385,7 @@ def batch_update_issues(
                 context=_mention_context_for_visibility(comment.visibility),
             ),
             title="有人提到了你",
-            body=f"「{track.title}」的问题「{issue.title}」状态备注中提到了你",
+            body=f"「{track.title}」的问题「{issue_summary(issue)}」状态备注中提到了你",
             track=track,
             issue=issue,
             background_tasks=background_tasks,

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.issue import IssueSeverity, IssueStatus, MarkerType
 from app.schemas.user import UserRead
@@ -24,9 +24,18 @@ class IssueMarkerRead(BaseModel):
 
 
 class IssueBase(BaseModel):
-    title: str = Field(..., min_length=1, max_length=200)
+    title: str = Field(default="", max_length=200)
     description: str = Field(..., min_length=1)
     severity: IssueSeverity = IssueSeverity.MAJOR
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _normalize_title(cls, value: object) -> object:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 
@@ -50,14 +59,38 @@ class IssueCreate(IssueBase):
         ),
     )
 
+    @field_validator("description")
+    @classmethod
+    def _require_non_empty_description(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("description must not be empty.")
+        return value
+
 
 
 class IssueUpdate(BaseModel):
-    title: str | None = None
+    title: str | None = Field(default=None, max_length=200)
     description: str | None = None
     status: IssueStatus | None = None
     severity: IssueSeverity | None = None
     status_note: str | None = None
+    markers: list[IssueMarkerCreate] | None = None
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _normalize_optional_title(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("description")
+    @classmethod
+    def _validate_optional_description(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("description must not be empty.")
+        return value
 
 
 class IssueAudioRead(BaseModel):

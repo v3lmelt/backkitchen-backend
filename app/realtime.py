@@ -4,12 +4,20 @@ from app.ws_manager import manager as track_manager
 from app.ws_manager import notification_manager
 
 
-def broadcast_track_updated(background_tasks: BackgroundTasks, track_id: int) -> None:
+def broadcast_track_updated(
+    background_tasks: BackgroundTasks,
+    track_id: int,
+    *,
+    extra: dict | None = None,
+) -> None:
     """Schedule a track-level refresh event for all subscribers."""
+    message: dict = {"type": "track_updated", "track_id": track_id}
+    if extra:
+        message.update(extra)
     background_tasks.add_task(
         track_manager.broadcast,
         track_id,
-        {"type": "track_updated", "track_id": track_id},
+        message,
     )
 
 
