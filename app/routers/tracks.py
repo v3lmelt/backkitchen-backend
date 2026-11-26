@@ -1248,7 +1248,7 @@ def list_tracks(
     stmt = (
         select(Track)
         .where(Track.archived_at.is_(None))
-        .order_by(Track.id)
+        .order_by(Track.album_id, Track.track_number.asc().nulls_last(), Track.id)
         .limit(limit)
         .offset(offset)
     )
