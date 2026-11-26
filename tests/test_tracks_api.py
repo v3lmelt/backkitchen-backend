@@ -3663,3 +3663,70 @@ def test_assign_reviewer_dedupes_duplicate_user_ids_in_request(client, db_sessio
     ).all()
     assert len(pending_assignments) == 1
     assert pending_assignments[0].user_id == reviewer.id
+
+
+def test_list_tracks_orders_by_album_and_track_number(client, db_session, factory, auth_headers):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    album1 = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter])
+    album2 = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter])
+
+    a1_t1 = factory.track(album=album1, submitter=submitter, status="peer_review")
+    a2_t1 = factory.track(album=album2, submitter=submitter, status="peer_review")
+    a1_t2 = factory.track(album=album1, submitter=submitter, status="peer_review")
+    a1_t3 = factory.track(album=album1, submitter=submitter, status="peer_review")
+    a1_t4 = factory.track(album=album1, submitter=submitter, status="peer_review")
+    a2_t2 = factory.track(album=album2, submitter=submitter, status="peer_review")
+
+    a1_t1.track_number = 3
+    a1_t2.track_number = None
+    a1_t3.track_number = 1
+    a1_t4.track_number = None
+    a2_t1.track_number = 2
+    a2_t2.track_number = 1
+    db_session.commit()
+
+    all_response = client.get("/api/tracks", headers=auth_headers(producer))
+    assert all_response.status_code == 200
+    assert [item["id"] for item in all_response.json()] == [
+        a1_t3.id,
+        a1_t1.id,
+        a1_t2.id,
+        a1_t4.id,
+        a2_t2.id,
+        a2_t1.id,
+    ]
+
+    album1_response = client.get(
+        "/api/tracks",
+        headers=auth_headers(producer),
+        params={"album_id": album1.id},
+    )
+    assert album1_response.status_code == 200
+    assert [item["id"] for item in album1_response.json()] == [
+        a1_t3.id,
+        a1_t1.id,
+        a1_t2.id,
+        a1_t4.id,
+    ]
+
+    reorder_response = client.patch(
+        f"/api/albums/{album1.id}/track-order",
+        headers=auth_headers(producer),
+        json={"track_ids": [a1_t4.id, a1_t2.id, a1_t1.id]},
+    )
+    assert reorder_response.status_code == 200
+
+    reordered_response = client.get(
+        "/api/tracks",
+        headers=auth_headers(producer),
+        params={"album_id": album1.id},
+    )
+    assert reordered_response.status_code == 200
+    assert [item["id"] for item in reordered_response.json()] == [
+        a1_t4.id,
+        a1_t2.id,
+        a1_t1.id,
+        a1_t3.id,
+    ]
