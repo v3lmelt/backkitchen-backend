@@ -1,0 +1,250 @@
+import copy
+import io
+import json
+import zipfile
+
+from app.models.album_member import AlbumMember
+from app.models.circle import Circle, CircleInviteCode, CircleMember
+from app.models.stage_assignment import StageAssignment, StageAssignmentStatus
+from app.workflow_defaults import DEFAULT_WORKFLOW_CONFIG
+from datetime import datetime, timedelta, timezone
+
+
+def test_circle_invite_preview_auto_add_and_sync(client, db_session, factory, auth_headers):
+    producer = factory.user(role="producer", display_name="Producer A")
+    new_member = factory.user(role="member", display_name="New Composer")
+    existing_member = factory.user(role="member", display_name="Existing Member")
+    me = factory.user(role="mastering_engineer")
+
+    circle = Circle(name="Back Kitchen", description="Doujin sound circle", created_by=producer.id)
+    db_session.add(circle)
+    db_session.flush()
+    db_session.add_all([
+        CircleMember(circle_id=circle.id, user_id=producer.id, role="owner"),
+        CircleMember(circle_id=circle.id, user_id=existing_member.id, role="member"),
+        CircleMember(circle_id=circle.id, user_id=me.id, role="mastering_engineer"),
+    ])
+    db_session.commit()
+
+    # Create an album with auto_add_circle_members=True
+    album_auto = factory.album(producer=producer, mastering_engineer=me, members=[])
+    album_auto.circle_id = circle.id
+    album_auto.auto_add_circle_members = True
+    # Create an album without auto_add_circle_members
+    album_manual = factory.album(producer=producer, mastering_engineer=me, members=[])
+    album_manual.circle_id = circle.id
+    album_manual.auto_add_circle_members = False
+    db_session.commit()
+
+    invite = CircleInviteCode(
+        circle_id=circle.id,
+        code="JOIN1234",
+        role="member",
+        created_by=producer.id,
+        expires_at=datetime.now(timezone.utc) + timedelta(days=7),
+        is_active=True,
+    )
+    db_session.add(invite)
+    db_session.commit()
+
+    # Public preview requires no auth
+    preview = client.get("/api/circles/invite-preview/JOIN1234")
+    assert preview.status_code == 200
+    pdata = preview.json()
+    assert pdata["circle_name"] == "Back Kitchen"
+    assert pdata["role"] == "member"
+    assert pdata["member_count"] == 3
+
+    # Unknown code -> 404
+    assert client.get("/api/circles/invite-preview/UNKNOWN").status_code == 404
+
+    # Joining circle auto-adds to album_auto, NOT album_manual
+    joined = client.post(
+        "/api/circles/join",
+        headers=auth_headers(new_member),
+        json={"code": "JOIN1234"},
+    )
+    assert joined.status_code == 200
+
+    auto_member_ids = {
+        m.user_id
+        for m in db_session.query(AlbumMember).filter_by(album_id=album_auto.id).all()
+    }
+    manual_member_ids = {
+        m.user_id
+        for m in db_session.query(AlbumMember).filter_by(album_id=album_manual.id).all()
+    }
+    assert new_member.id in auto_member_ids
+    assert new_member.id not in manual_member_ids
+
+    # One-click sync adds all missing circle members to album_manual
+    synced = client.post(
+        f"/api/albums/{album_manual.id}/members/sync-circle",
+        headers=auth_headers(producer),
+    )
+    assert synced.status_code == 200
+    sdata = synced.json()
+    assert sdata["added_count"] >= 2
+    synced_ids = {m["user_id"] for m in sdata["album"]["members"]}
+    assert {producer.id, existing_member.id, new_member.id, me.id}.issubset(synced_ids)
+
+
+def test_workflow_presets_endpoint(client, factory, auth_headers):
+    producer = factory.user(role="producer")
+    res = client.get("/api/workflow/presets", headers=auth_headers(producer))
+    assert res.status_code == 200
+    presets = res.json()
+    ids = [p["id"] for p in presets]
+    assert ids == ["standard", "producer_direct_mastering", "peer_only"]
+    for preset in presets:
+        assert preset["workflow_config"]["version"] == 2
+        assert len(preset["workflow_config"]["steps"]) >= 3
+
+
+def test_mastering_batch_source_export(client, db_session, factory, auth_headers):
+    producer = factory.user(role="producer")
+    member = factory.user(role="member")
+    me = factory.user(role="mastering_engineer")
+    album = factory.album(producer=producer, mastering_engineer=me, members=[member])
+    t1 = factory.track(album=album, submitter=member, status="mastering")
+    t1.title = "Track One"
+    t1.track_number = 1
+    t2 = factory.track(album=album, submitter=member, status="peer_review")
+    t2.title = "Track Two"
+    t2.track_number = 2
+    db_session.commit()
+
+    # Member cannot export
+    assert client.get(
+        f"/api/albums/{album.id}/export-sources/stream",
+        headers=auth_headers(member),
+    ).status_code == 403
+
+    # Mastering engineer can export default mastering-stage tracks
+    stream_res = client.get(
+        f"/api/albums/{album.id}/export-sources/stream",
+        headers=auth_headers(me),
+    )
+    assert stream_res.status_code == 200
+    events = [
+        json.loads(line[6:])
+        for line in stream_res.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    complete = next(e for e in events if e["type"] == "complete")
+    assert complete["processed"] == 1
+
+    dl_res = client.get(
+        f"/api/albums/{album.id}/export/download/{complete['download_id']}",
+        headers=auth_headers(me),
+    )
+    assert dl_res.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(dl_res.content)) as zf:
+        names = zf.namelist()
+        assert "01_Track One_v1.wav" in names
+        assert "manifest.json" in names
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert manifest["kind"] == "sources"
+        assert len(manifest["tracks"]) == 1
+
+
+def test_producer_blockers_grouped_by_person(client, db_session, factory, auth_headers):
+    producer = factory.user(role="producer", display_name="Kira")
+    composer = factory.user(role="member", display_name="Nova")
+    reviewer = factory.user(role="member", display_name="Sora")
+    me = factory.user(role="mastering_engineer", display_name="Echo")
+    album = factory.album(producer=producer, mastering_engineer=me, members=[composer, reviewer])
+
+    t_rev = factory.track(album=album, submitter=composer, status="peer_revision")
+    t_rev.title = "Needs Rev"
+    t_peer = factory.track(album=album, submitter=composer, status="peer_review")
+    t_peer.title = "Needs Peer"
+    t_master = factory.track(album=album, submitter=composer, status="mastering")
+    t_master.title = "Needs Master"
+    db_session.add(
+        StageAssignment(
+            track_id=t_peer.id,
+            stage_id="peer_review",
+            user_id=reviewer.id,
+            status=StageAssignmentStatus.PENDING,
+        )
+    )
+    db_session.commit()
+
+    res = client.get("/api/albums/blockers", headers=auth_headers(producer))
+    assert res.status_code == 200
+    groups = {g["user_id"]: g for g in res.json()}
+    assert composer.id in groups
+    assert groups[composer.id]["items"][0]["track_id"] == t_rev.id
+    assert groups[composer.id]["items"][0]["reason_key"] == "revision"
+    assert reviewer.id in groups
+    assert groups[reviewer.id]["items"][0]["track_id"] == t_peer.id
+    assert groups[reviewer.id]["items"][0]["reason_key"] == "peer_review"
+    assert me.id in groups
+    assert groups[me.id]["items"][0]["track_id"] == t_master.id
+    assert groups[me.id]["items"][0]["reason_key"] == "mastering"
+
+
+def test_multi_reviewer_auto_settles_without_group_finalization(client, db_session, factory, auth_headers):
+    producer = factory.user(role="producer")
+    composer = factory.user(role="member")
+    r1 = factory.user(role="member")
+    r2 = factory.user(role="member")
+    me = factory.user(role="mastering_engineer")
+
+    wf = copy.deepcopy(DEFAULT_WORKFLOW_CONFIG)
+    for step in wf["steps"]:
+        if step["id"] == "peer_review":
+            step["required_reviewer_count"] = 2
+            step["assignment_mode"] = "manual"
+
+    album = factory.album(producer=producer, mastering_engineer=me, members=[composer, r1, r2], workflow_config=wf)
+
+    # Case 1: Both pass -> automatically advances to producer_gate
+    t_pass = factory.track(album=album, submitter=composer, status="peer_review")
+    db_session.add_all([
+        StageAssignment(track_id=t_pass.id, stage_id="peer_review", user_id=r1.id, status=StageAssignmentStatus.PENDING),
+        StageAssignment(track_id=t_pass.id, stage_id="peer_review", user_id=r2.id, status=StageAssignmentStatus.PENDING),
+    ])
+    db_session.commit()
+
+    res1 = client.post(
+        f"/api/tracks/{t_pass.id}/workflow/transition",
+        headers=auth_headers(r1),
+        json={"decision": "pass"},
+    )
+    assert res1.status_code == 200
+    assert res1.json()["status"] == "peer_review"
+    assert res1.json()["review_state"]["requires_group_finalization"] is False
+
+    res2 = client.post(
+        f"/api/tracks/{t_pass.id}/workflow/transition",
+        headers=auth_headers(r2),
+        json={"decision": "pass"},
+    )
+    assert res2.status_code == 200
+    assert res2.json()["status"] == "producer_gate"
+
+    # Case 2: One passes, one requests revision -> automatically routes to peer_revision
+    t_rev = factory.track(album=album, submitter=composer, status="peer_review")
+    db_session.add_all([
+        StageAssignment(track_id=t_rev.id, stage_id="peer_review", user_id=r1.id, status=StageAssignmentStatus.PENDING),
+        StageAssignment(track_id=t_rev.id, stage_id="peer_review", user_id=r2.id, status=StageAssignmentStatus.PENDING),
+    ])
+    db_session.commit()
+
+    r_rev1 = client.post(
+        f"/api/tracks/{t_rev.id}/workflow/transition",
+        headers=auth_headers(r1),
+        json={"decision": "needs_revision"},
+    )
+    assert r_rev1.status_code == 200
+    assert r_rev1.json()["status"] == "peer_review"
+
+    r_rev2 = client.post(
+        f"/api/tracks/{t_rev.id}/workflow/transition",
+        headers=auth_headers(r2),
+        json={"decision": "pass"},
+    )
+    assert r_rev2.status_code == 200
+    assert r_rev2.json()["status"] == "peer_revision"

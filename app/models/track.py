@@ -170,6 +170,18 @@ class Track(Base):
         back_populates="track",
         cascade="all, delete-orphan",
     )
+    share_links: Mapped[list["TrackShareLink"]] = relationship(  # noqa: F821
+        "TrackShareLink",
+        back_populates="track",
+        cascade="all, delete-orphan",
+        order_by="TrackShareLink.created_at.desc()",
+    )
+    share_links: Mapped[list["TrackShareLink"]] = relationship(  # noqa: F821
+        "TrackShareLink",
+        back_populates="track",
+        cascade="all, delete-orphan",
+        order_by="TrackShareLink.created_at.desc()",
+    )
 
     def __repr__(self) -> str:
         return f"<Track(id={self.id}, title='{self.title}', status='{self.status}')>"

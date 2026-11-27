@@ -2837,18 +2837,10 @@ def test_multi_reviewer_forward_waits_for_required_count(client, db_session, fac
         json={"decision": "pass"},
     )
     assert second.status_code == 200
-    assert second.json()["status"] == "custom_review"
-
-    finalize = client.post(
-        f"/api/tracks/{track.id}/workflow/transition",
-        headers=auth_headers(reviewer_a),
-        json={"decision": "pass"},
-    )
-    assert finalize.status_code == 200
-    assert finalize.json()["status"] == "producer_gate"
+    assert second.json()["status"] == "producer_gate"
 
 
-def test_multi_reviewer_non_forward_decision_waits_for_peer_finalization(client, db_session, factory, auth_headers):
+def test_multi_reviewer_non_forward_decision_auto_settles_to_revision(client, db_session, factory, auth_headers):
     producer = factory.user(role="producer")
     mastering = factory.user(role="mastering_engineer")
     submitter = factory.user(username="submitter")
@@ -2916,15 +2908,7 @@ def test_multi_reviewer_non_forward_decision_waits_for_peer_finalization(client,
         json={"decision": "needs_revision"},
     )
     assert rollback.status_code == 200
-    assert rollback.json()["status"] == "custom_review"
-
-    finalize = client.post(
-        f"/api/tracks/{track.id}/workflow/transition",
-        headers=auth_headers(reviewer_a),
-        json={"decision": "needs_revision"},
-    )
-    assert finalize.status_code == 200
-    assert finalize.json()["status"] == "custom_revision"
+    assert rollback.json()["status"] == "custom_revision"
 
 
 def test_first_revision_request_keeps_suggestion_until_direct_action(client, db_session, factory, auth_headers):
@@ -3334,15 +3318,7 @@ def test_producer_can_participate_in_peer_review_and_still_use_producer_gate(cli
         json={"decision": "pass"},
     )
     assert reviewer_review.status_code == 200
-    assert reviewer_review.json()["status"] == "peer_review"
-
-    finalize = client.post(
-        f"/api/tracks/{track.id}/workflow/transition",
-        headers=auth_headers(producer),
-        json={"decision": "pass"},
-    )
-    assert finalize.status_code == 200
-    assert finalize.json()["status"] == "producer_gate"
+    assert reviewer_review.json()["status"] == "producer_gate"
 
     producer_gate = client.get(f"/api/tracks/{track.id}", headers=auth_headers(producer))
     assert producer_gate.status_code == 200

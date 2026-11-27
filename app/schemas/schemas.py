@@ -51,6 +51,9 @@ from app.schemas.album import (
     AlbumStats,
     WebhookConfig,
     WebhookDeliveryRead,
+    AlbumCircleSyncResponse,
+    BlockerTrackItem,
+    BlockerPersonGroup,
 )
 
 from app.schemas.circle import (
@@ -63,6 +66,7 @@ from app.schemas.circle import (
     CircleSummary,
     InviteCodeCreate,
     InviteCodeRead,
+    InviteCodePreviewRead,
     JoinCircleRequest,
 )
 
@@ -120,6 +124,7 @@ from app.schemas.workflow import (
     WorkflowTemplateCreate,
     WorkflowTemplateUpdate,
     WorkflowTemplateRead,
+    WorkflowPresetRead,
 )
 
 from app.schemas.notification import (
@@ -154,6 +159,14 @@ from app.schemas.audio_analysis import (
     AudioAnalysis,
     AudioAnalysisRead,
     PremasterSpec,
+)
+
+from app.schemas.share import (
+    TrackShareLinkCreate,
+    TrackShareLinkRead,
+    SharedCommentRead,
+    SharedIssueRead,
+    SharedTrackView,
 )
 
 __all__ = [
@@ -196,6 +209,9 @@ __all__ = [
     "AlbumStats",
     "WebhookConfig",
     "WebhookDeliveryRead",
+    "AlbumCircleSyncResponse",
+    "BlockerTrackItem",
+    "BlockerPersonGroup",
     "CircleMemberRead",
     "CircleBase",
     "CircleCreate",
@@ -205,6 +221,7 @@ __all__ = [
     "CircleSummary",
     "InviteCodeCreate",
     "InviteCodeRead",
+    "InviteCodePreviewRead",
     "JoinCircleRequest",
     "TrackSourceVersionRead",
     "MasterDeliveryRead",
@@ -253,6 +270,7 @@ __all__ = [
     "WorkflowTemplateCreate",
     "WorkflowTemplateUpdate",
     "WorkflowTemplateRead",
+    "WorkflowPresetRead",
     "NotificationRead",
     "DiscussionImageRead",
     "DiscussionAudioRead",
@@ -275,4 +293,9 @@ __all__ = [
     "AudioAnalysis",
     "AudioAnalysisRead",
     "PremasterSpec",
+    "TrackShareLinkCreate",
+    "TrackShareLinkRead",
+    "SharedCommentRead",
+    "SharedIssueRead",
+    "SharedTrackView",
 ]

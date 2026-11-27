@@ -27,6 +27,7 @@ class AlbumCreate(AlbumBase):
     circle_id: int | None = None
     circle_name: str | None = Field(default=None, max_length=200)
     quick_followup_enabled: bool = False
+    auto_add_circle_members: bool = False
     genres: list[str] | None = None
     mastering_engineer_id: int | None = None
     member_ids: list[int] = Field(default_factory=list)
@@ -43,6 +44,7 @@ class AlbumMetadataUpdate(BaseModel):
     catalog_number: str | None = Field(default=None, max_length=50)
     circle_name: str | None = Field(default=None, max_length=200)
     quick_followup_enabled: bool | None = None
+    auto_add_circle_members: bool | None = None
     genres: list[str] | None = None
 
 
@@ -92,6 +94,7 @@ class AlbumRead(AlbumBase):
     circle_id: int | None = None
     circle_name: str | None = None
     quick_followup_enabled: bool
+    auto_add_circle_members: bool = False
     genres: list[str] | None = None
     cover_image: str | None = None
     producer_id: int | None = None
@@ -155,3 +158,31 @@ class WebhookDeliveryRead(BaseModel):
     target_url: str
     error_detail: str | None
     created_at: datetime
+
+
+class AlbumCircleSyncResponse(BaseModel):
+    added_count: int
+    total_member_count: int
+    album: AlbumRead
+
+
+class BlockerTrackItem(BaseModel):
+    track_id: int
+    track_title: str
+    track_number: int | None = None
+    album_id: int
+    album_title: str
+    status: str
+    stage_label: str
+    reason_key: str
+    updated_at: datetime
+
+
+class BlockerPersonGroup(BaseModel):
+    person_key: str
+    user_id: int | None = None
+    display_name: str
+    avatar_image: str | None = None
+    is_external: bool = False
+    track_count: int
+    items: list[BlockerTrackItem] = Field(default_factory=list)

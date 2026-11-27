@@ -136,6 +136,179 @@ DEFAULT_WORKFLOW_CONFIG: dict = {
     ],
 }
 
+PRODUCER_DIRECT_MASTERING_WORKFLOW_CONFIG: dict = {
+    "version": 2,
+    "steps": [
+        {
+            "id": "intake",
+            "label": "Intake",
+            "type": "approval",
+            "ui_variant": "intake",
+            "assignee_role": "producer",
+            "order": 0,
+            "transitions": {
+                "accept": "producer_gate",
+                "reject_final": "__rejected",
+                "reject_resubmittable": "__rejected_resubmittable",
+            },
+            "allow_permanent_reject": True,
+        },
+        {
+            "id": "producer_gate",
+            "label": "Producer Review",
+            "type": "approval",
+            "ui_variant": "producer_gate",
+            "assignee_role": "producer",
+            "order": 1,
+            "transitions": {
+                "approve": "mastering",
+                "reject": "producer_revision",
+            },
+            "allow_permanent_reject": False,
+        },
+        {
+            "id": "producer_revision",
+            "label": "Producer Revision",
+            "type": "revision",
+            "assignee_role": "submitter",
+            "order": 2,
+            "return_to": "producer_gate",
+            "transitions": {},
+        },
+        {
+            "id": "mastering",
+            "label": "Mastering",
+            "type": "delivery",
+            "ui_variant": "mastering",
+            "assignee_role": "mastering_engineer",
+            "order": 3,
+            "transitions": {
+                "deliver": "final_review",
+                "request_revision": "mastering_revision",
+            },
+            "revision_step": "mastering_revision",
+            "require_confirmation": True,
+        },
+        {
+            "id": "mastering_revision",
+            "label": "Mastering Revision",
+            "type": "revision",
+            "assignee_role": "submitter",
+            "order": 4,
+            "return_to": "mastering",
+            "transitions": {},
+        },
+        {
+            "id": "final_review",
+            "label": "Final Review",
+            "type": "approval",
+            "ui_variant": "final_review",
+            "assignee_role": "producer",
+            "actor_roles": ["submitter"],
+            "order": 5,
+            "transitions": {
+                "reject_to_mastering": "mastering",
+            },
+            "allow_permanent_reject": False,
+        },
+    ],
+}
+
+PEER_ONLY_WORKFLOW_CONFIG: dict = {
+    "version": 2,
+    "steps": [
+        {
+            "id": "intake",
+            "label": "Intake",
+            "type": "approval",
+            "ui_variant": "intake",
+            "assignee_role": "producer",
+            "order": 0,
+            "transitions": {
+                "accept": "peer_review",
+                "accept_producer_direct": "producer_gate",
+                "reject_final": "__rejected",
+                "reject_resubmittable": "__rejected_resubmittable",
+            },
+            "allow_permanent_reject": True,
+        },
+        {
+            "id": "peer_review",
+            "label": "Peer Review",
+            "type": "review",
+            "ui_variant": "peer_review",
+            "assignee_role": "peer_reviewer",
+            "order": 1,
+            "transitions": {
+                "pass": "producer_gate",
+                "needs_revision": "peer_revision",
+            },
+            "revision_step": "peer_revision",
+            "assignment_mode": "auto",
+            "required_reviewer_count": 1,
+        },
+        {
+            "id": "peer_revision",
+            "label": "Peer Revision",
+            "type": "revision",
+            "assignee_role": "submitter",
+            "order": 2,
+            "return_to": "peer_review",
+            "transitions": {},
+        },
+        {
+            "id": "producer_gate",
+            "label": "Producer Review",
+            "type": "approval",
+            "ui_variant": "producer_gate",
+            "assignee_role": "producer",
+            "order": 3,
+            "transitions": {
+                "approve": "__completed",
+                "reject": "producer_revision",
+                "reject_to_peer_review": "peer_review",
+            },
+            "allow_permanent_reject": False,
+        },
+        {
+            "id": "producer_revision",
+            "label": "Producer Revision",
+            "type": "revision",
+            "assignee_role": "submitter",
+            "order": 4,
+            "return_to": "producer_gate",
+            "transitions": {},
+        },
+    ],
+}
+
+WORKFLOW_PRESETS: list[dict] = [
+    {
+        "id": "standard",
+        "name_zh": "标准完整流程",
+        "name_en": "Standard Full Flow",
+        "description_zh": "收歌、同行审听、主催复核、母带制作与双人终审",
+        "description_en": "Intake, peer review, producer check, mastering, and final sign-off.",
+        "workflow_config": DEFAULT_WORKFLOW_CONFIG,
+    },
+    {
+        "id": "producer_direct_mastering",
+        "name_zh": "主催直审 + 母带",
+        "name_en": "Producer Direct + Mastering",
+        "description_zh": "跳过同行审听，主催确认后直接进入母带制作与终审",
+        "description_en": "Skip peer review; go straight from producer check to mastering and sign-off.",
+        "workflow_config": PRODUCER_DIRECT_MASTERING_WORKFLOW_CONFIG,
+    },
+    {
+        "id": "peer_only",
+        "name_zh": "仅审听（不含母带）",
+        "name_en": "Review Only (No Mastering)",
+        "description_zh": "收歌、同行审听与主催定稿，适合曲师自行母带的合集",
+        "description_en": "Intake, peer review, and producer sign-off without a mastering stage.",
+        "workflow_config": PEER_ONLY_WORKFLOW_CONFIG,
+    },
+]
+
 # V1 config (legacy) — kept so that parse_workflow_config can upgrade on the fly.
 # Not exported; only used internally by the engine's v1→v2 migration path.
 _LEGACY_V1_CONFIG: dict = {

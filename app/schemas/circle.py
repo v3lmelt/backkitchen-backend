@@ -78,5 +78,16 @@ class InviteCodeRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class InviteCodePreviewRead(BaseModel):
+    code: str
+    circle_id: int
+    circle_name: str
+    circle_description: str | None = None
+    circle_logo_url: str | None = None
+    role: str
+    expires_at: datetime
+    member_count: int = 0
+
+
 class JoinCircleRequest(BaseModel):
     code: str = Field(..., min_length=1, max_length=16)

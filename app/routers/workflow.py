@@ -12,10 +12,10 @@ import copy
 from fastapi import APIRouter, Depends
 
 from app.models.user import User
-from app.schemas.schemas import WorkflowConfigSchema
+from app.schemas.schemas import WorkflowConfigSchema, WorkflowPresetRead
 from app.security import get_current_user
 from app.track_serializers import annotate_workflow_step_metadata
-from app.workflow_defaults import DEFAULT_WORKFLOW_CONFIG
+from app.workflow_defaults import DEFAULT_WORKFLOW_CONFIG, WORKFLOW_PRESETS
 
 router = APIRouter(prefix="/api/workflow", tags=["workflow"])
 
@@ -28,3 +28,26 @@ def get_default_workflow_config(
     return annotate_workflow_step_metadata(
         WorkflowConfigSchema(**copy.deepcopy(DEFAULT_WORKFLOW_CONFIG))
     )
+
+
+@router.get("/presets", response_model=list[WorkflowPresetRead])
+def get_workflow_presets(
+    current_user: User = Depends(get_current_user),
+) -> list[WorkflowPresetRead]:
+    """Return built-in validated workflow presets for quick album setup."""
+    presets: list[WorkflowPresetRead] = []
+    for preset in WORKFLOW_PRESETS:
+        config_schema = annotate_workflow_step_metadata(
+            WorkflowConfigSchema(**copy.deepcopy(preset["workflow_config"]))
+        )
+        presets.append(
+            WorkflowPresetRead(
+                id=preset["id"],
+                name_zh=preset["name_zh"],
+                name_en=preset["name_en"],
+                description_zh=preset["description_zh"],
+                description_en=preset["description_en"],
+                workflow_config=config_schema,
+            )
+        )
+    return presets

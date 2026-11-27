@@ -53,7 +53,7 @@ def test_dedicated_stage_work_without_transitions(client, factory, auth_headers,
     assert other["viewer_can_open_workflow"] is False
 
 
-def test_submitted_review_waits_for_quorum_before_becoming_actionable_again(client, db_session, factory, auth_headers):
+def test_submitted_review_clears_pending_work_without_second_finalization(client, db_session, factory, auth_headers):
     producer, engineer, composer, first, second = [factory.user() for _ in range(5)]
     config = copy.deepcopy(DEFAULT_WORKFLOW_CONFIG)
     next(step for step in config["steps"] if step["id"] == "peer_review")["required_reviewer_count"] = 2
@@ -73,8 +73,8 @@ def test_submitted_review_waits_for_quorum_before_becoming_actionable_again(clie
     assignments[1].status = "completed"
     assignments[1].decision = "pass"
     db_session.commit()
-    ready = client.get(f"/api/tracks/{track.id}", headers=auth_headers(first)).json()["track"]
-    assert ready["viewer_has_pending_work"] is True
+    settled = client.get(f"/api/tracks/{track.id}", headers=auth_headers(first)).json()["track"]
+    assert settled["viewer_has_pending_work"] is False
 
 
 @pytest.mark.parametrize("decision", ["approve", "reject"])

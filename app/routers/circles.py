@@ -17,6 +17,7 @@ from app.circle_permissions import (
 from app.config import settings
 from app.database import get_db
 from app.models.album import Album
+from app.models.album_member import AlbumMember
 from app.models.circle import Circle, CircleInviteCode, CircleMember
 from app.models.user import User
 from app.models.workflow_template import WorkflowTemplate
@@ -28,6 +29,7 @@ from app.schemas.schemas import (
     CircleSummary,
     CircleUpdate,
     InviteCodeCreate,
+    InviteCodePreviewRead,
     InviteCodeRead,
     JoinCircleRequest,
     UserRead,
@@ -322,6 +324,43 @@ def revoke_invite_code(
     db.commit()
 
 
+# ── public invite preview (no auth) ──────────────────────────────────────────
+@router.get("/invite-preview/{code}", response_model=InviteCodePreviewRead)
+def preview_invite_code(
+    code: str,
+    db: Session = Depends(get_db),
+) -> InviteCodePreviewRead:
+    invite = db.execute(
+        select(CircleInviteCode).where(CircleInviteCode.code == code)
+    ).scalar_one_or_none()
+    if invite is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invite link not found.")
+    if not invite.is_active:
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="This invite link has been revoked.")
+
+    now = datetime.now(timezone.utc)
+    expires = invite.expires_at
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if now > expires:
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="This invite link has expired.")
+
+    circle = db.get(Circle, invite.circle_id)
+    if circle is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Circle not found.")
+
+    return InviteCodePreviewRead(
+        code=invite.code,
+        circle_id=circle.id,
+        circle_name=circle.name,
+        circle_description=circle.description,
+        circle_logo_url=circle.logo_url,
+        role=invite.role,
+        expires_at=invite.expires_at,
+        member_count=len(circle.members),
+    )
+
+
 # ── join circle via invite code ───────────────────────────────────────────────
 @router.post("/join", response_model=CircleSummary, status_code=status.HTTP_200_OK)
 def join_circle(
@@ -360,6 +399,27 @@ def join_circle(
         role=invite.role,
     )
     db.add(member)
+
+    auto_add_albums = db.scalars(
+        select(Album).where(
+            Album.circle_id == invite.circle_id,
+            Album.archived_at.is_(None),
+            Album.auto_add_circle_members.is_(True),
+        )
+    ).all()
+    if auto_add_albums:
+        existing_album_ids = set(
+            db.scalars(
+                select(AlbumMember.album_id).where(
+                    AlbumMember.user_id == current_user.id,
+                    AlbumMember.album_id.in_([a.id for a in auto_add_albums]),
+                )
+            ).all()
+        )
+        for album in auto_add_albums:
+            if album.id not in existing_album_ids:
+                db.add(AlbumMember(album_id=album.id, user_id=current_user.id))
+
     db.commit()
 
     circle = db.get(Circle, invite.circle_id)

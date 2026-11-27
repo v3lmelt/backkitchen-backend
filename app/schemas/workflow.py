@@ -383,3 +383,12 @@ class WorkflowTemplateRead(BaseModel):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class WorkflowPresetRead(BaseModel):
+    id: str
+    name_zh: str
+    name_en: str
+    description_zh: str
+    description_en: str
+    workflow_config: WorkflowConfigSchema

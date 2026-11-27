@@ -142,17 +142,18 @@ def test_flexible_reentry_preserves_history_and_uses_saved_roster(client, auth_h
     assert snapshot(client, auth_headers, producer, track)["flexible"]
 
 
-def test_existing_review_keeps_group_finalization(client, auth_headers, review_case, db_session):
+def test_existing_review_auto_settles_without_group_finalization(client, auth_headers, review_case, db_session):
     producer, _, reviewers, album, track, _ = review_case
     config = json.loads(album.workflow_config)
     next(s for s in config["steps"] if s["id"] == "peer_review")["required_reviewer_count"] = 2
     album.workflow_config = json.dumps(config)
     db_session.commit()
     assert not snapshot(client, auth_headers, producer, track)["flexible"]
-    assert submit(client, auth_headers, track, reviewers[0]).json()["status"] == "peer_review"
+    first = submit(client, auth_headers, track, reviewers[0])
+    assert first.json()["status"] == "peer_review"
+    assert first.json()["review_state"]["requires_group_finalization"] is False
     result = submit(client, auth_headers, track, reviewers[1])
-    assert result.json()["status"] == "peer_review"
-    assert result.json()["review_state"]["requires_group_finalization"]
+    assert result.json()["status"] == "producer_gate"
 
 
 def test_flexible_review_disables_early_revision_and_keeps_anonymous_history(client, auth_headers, review_case, db_session):

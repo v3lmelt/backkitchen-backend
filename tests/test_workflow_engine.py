@@ -316,9 +316,6 @@ def test_fixed_review_requires_all_actual_assignees_before_final_decision(
     assert track.status == "peer_review"
 
     execute_transition(db_session, album, track, reviewer_b, "pass", BackgroundTasks())
-    assert track.status == "peer_review"
-
-    execute_transition(db_session, album, track, reviewer_a, "pass", BackgroundTasks())
     assert track.status == "producer_gate"
 
 
@@ -393,8 +390,6 @@ def test_fixed_review_allows_producer_as_assigned_reviewer(
     execute_transition(db_session, album, track, producer, "pass", BackgroundTasks())
     assert track.status == "peer_review"
     execute_transition(db_session, album, track, reviewer, "pass", BackgroundTasks())
-    assert track.status == "peer_review"
-    execute_transition(db_session, album, track, producer, "pass", BackgroundTasks())
     assert track.status == "producer_gate"
 
 
@@ -668,9 +663,6 @@ def test_multi_reviewer_assignments_do_not_allow_early_review_finalization(
     assert exc_info.value.status_code == 403
 
     execute_transition(db_session, album, track, reviewer_b, "pass", BackgroundTasks())
-    assert track.status == "peer_review"
-
-    execute_transition(db_session, album, track, reviewer_a, "pass", BackgroundTasks())
     assert track.status == "producer_gate"
 
 
@@ -917,18 +909,13 @@ def test_execute_transition_review_quorum_notification_includes_actor_context(mo
 
     execute_transition(db_session, album, track, reviewer_b, "pass", BackgroundTasks())
 
-    assert notifications == [{
-        "recipients": [reviewer_a.id],
-        "event_type": "workflow_review_ready_for_final_decision",
-        "title": "同行评审已达成人数",
-        "body": f"「{track.title}」的同行评审已满足人数要求，请评审组内汇总意见并提交最终结论。",
-        "kwargs": {
-            "related_track_id": track.id,
-            "background_tasks": ANY,
-            "album_id": track.album_id,
-            "webhook_context": {"actor_id": reviewer_b.id, "actor_name": reviewer_b.display_name},
-        },
-    }]
+    assert track.status == "producer_gate"
+    assert any(
+        producer.id in n["recipients"]
+        and (n["kwargs"].get("webhook_context") or {}).get("actor_id") == reviewer_b.id
+        and (n["kwargs"].get("webhook_context") or {}).get("actor_name") == reviewer_b.display_name
+        for n in notifications
+    )
 
 
 def test_execute_delivery_upload_respects_confirmation_requirement(factory):

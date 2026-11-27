@@ -98,7 +98,9 @@ def review_requires_group_finalization(
     step: "StepDef",
     assignments: list["StageAssignment"] | None = None,
 ) -> bool:
-    return step.type == "review" and not step.flexible_review and required_reviews_for_assignments(step, assignments) > 1
+    # Option A simplified peer review: multi-reviewer steps settle automatically
+    # once all required reviewers submit — no second-stage group finalization.
+    return False
 
 
 def _review_revision_target(step: "StepDef", steps: list["StepDef"]) -> str | None:
@@ -1364,7 +1366,9 @@ def execute_transition(
         db.flush()
 
         finished_reviews = completed_reviews + 1
-        if requires_group_finalization or is_revision_suggestion:
+        quorum_now_met = finished_reviews >= required_reviews
+
+        if is_revision_suggestion:
             log_track_event(
                 db, track, user,
                 "workflow_review_progress",
@@ -1376,29 +1380,63 @@ def execute_transition(
                     "decision": decision,
                     "completed_reviews": finished_reviews,
                     "required_reviews": required_reviews,
-                    "quorum_reached": finished_reviews >= required_reviews,
+                    "quorum_reached": quorum_now_met,
                 },
             )
-
-            if finished_reviews >= required_reviews:
-                ready_reviewers = [
-                    assignment.user_id
-                    for assignment in review_assignments
-                    if assignment.user_id != user.id
-                ]
-                if ready_reviewers:
-                    notify(
-                        db,
-                        ready_reviewers,
-                        "workflow_review_ready_for_final_decision",
-                        "同行评审已达成人数",
-                        f"「{track.title}」的同行评审已满足人数要求，请评审组内汇总意见并提交最终结论。",
-                        related_track_id=track.id,
-                        background_tasks=background_tasks,
-                        album_id=track.album_id,
-                        webhook_context={"actor_id": user.id, "actor_name": user.display_name},
-                    )
             return
+
+        if not quorum_now_met:
+            log_track_event(
+                db, track, user,
+                "workflow_review_progress",
+                from_status=previous_status,
+                to_status=track.status,
+                payload={
+                    "step": step.id,
+                    "phase": infer_issue_phase_for_step(step),
+                    "decision": decision,
+                    "completed_reviews": finished_reviews,
+                    "required_reviews": required_reviews,
+                    "quorum_reached": False,
+                },
+            )
+            return
+
+        if required_reviews > 1:
+            log_track_event(
+                db, track, user,
+                "workflow_review_progress",
+                from_status=previous_status,
+                to_status=track.status,
+                payload={
+                    "step": step.id,
+                    "phase": infer_issue_phase_for_step(step),
+                    "decision": decision,
+                    "completed_reviews": finished_reviews,
+                    "required_reviews": required_reviews,
+                    "quorum_reached": True,
+                },
+            )
+            completed_decisions = [
+                a.decision
+                for a in review_assignments
+                if a.status == StageAssignmentStatus.COMPLETED and a.decision is not None
+            ]
+            if (
+                revision_decision is not None
+                and revision_target is not None
+                and any(d == revision_decision for d in completed_decisions)
+            ):
+                decision = revision_decision
+                target = revision_target
+            elif decision == revision_decision:
+                forward_candidates = [
+                    (d, t)
+                    for d, t in step.transitions.items()
+                    if d != revision_decision
+                ]
+                if forward_candidates:
+                    decision, target = forward_candidates[0]
 
     if is_direct_revision_request and pending_assignment is not None:
         pending_assignment.status = StageAssignmentStatus.COMPLETED

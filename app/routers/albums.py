@@ -29,6 +29,7 @@ from app.models.album import ALBUM_ARCHIVE_RETENTION_DAYS, Album
 from app.models.album_member import AlbumMember
 from app.models.circle import Circle, CircleMember
 from app.models.issue import Issue, IssueStatus
+from app.models.stage_assignment import StageAssignment, StageAssignmentStatus
 from app.models.track import Track, TrackStatus
 from app.models.track_composer import TrackComposer
 from app.models.user import User
@@ -36,7 +37,24 @@ from app.models.workflow_event import WorkflowEvent
 from app.models.workflow_template import WorkflowTemplate
 from app.notifications import notify
 from app.realtime import broadcast_track_updated
-from app.schemas.schemas import AlbumCreate, AlbumDeadlineUpdate, AlbumMetadataUpdate, AlbumRead, AlbumStats, AlbumTeamUpdate, TrackOrderUpdate, TrackRead, UserRead, WebhookConfig, WebhookDeliveryRead, WorkflowConfigSchema, WorkflowEventRead
+from app.schemas.schemas import (
+    AlbumCircleSyncResponse,
+    AlbumCreate,
+    AlbumDeadlineUpdate,
+    AlbumMetadataUpdate,
+    AlbumRead,
+    AlbumStats,
+    AlbumTeamUpdate,
+    BlockerPersonGroup,
+    BlockerTrackItem,
+    TrackOrderUpdate,
+    TrackRead,
+    UserRead,
+    WebhookConfig,
+    WebhookDeliveryRead,
+    WorkflowConfigSchema,
+    WorkflowEventRead,
+)
 from app.schemas.user import ComposerAccountRead
 from app.security import get_current_user
 from app.services.album_scope import AlbumScope, album_scope_condition
@@ -55,11 +73,244 @@ from app.services.audio_specs import read_specs
 from app.schemas.audio_analysis import AudioSpecs
 from app.track_permissions import ensure_album_manager, ensure_album_visibility, is_mastering_participant, issue_visible_to_user, peer_identity_anonymize_user_ids_for_viewer
 from app.track_serializers import IssueEventAudience, annotate_workflow_step_metadata, build_event_read, build_track_read, issue_event_visible_to_audience
-from app.workflow_engine import migrate_tracks_on_workflow_change, parse_workflow_config
+from app.workflow_engine import (
+    get_current_step,
+    migrate_tracks_on_workflow_change,
+    parse_workflow_config,
+    target_is_mastering_related,
+)
 from app.workflow_defaults import DEFAULT_WORKFLOW_CONFIG
 from app.workflow_user_scope import circle_workflow_user_ids, validate_circle_workflow_user_scope
 
 router = APIRouter(prefix="/api/albums", tags=["albums"])
+
+
+@router.get("/blockers", response_model=list[BlockerPersonGroup])
+def get_producer_blockers(
+    album_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[BlockerPersonGroup]:
+    """Return active tracks grouped by the person currently blocking progress."""
+    if album_id is not None:
+        album = ensure_album_manager(album_id, current_user, db)
+        if album.archived_at is not None:
+            return []
+        managed_albums = [album]
+    else:
+        all_albums = list(
+            db.scalars(
+                select(Album).where(Album.archived_at.is_(None)).order_by(Album.id)
+            ).all()
+        )
+        managed_albums = [a for a in all_albums if is_album_manager(a, current_user, db)]
+
+    if not managed_albums:
+        return []
+
+    album_by_id = {a.id: a for a in managed_albums}
+    config_by_album = {a.id: parse_workflow_config(a) for a in managed_albums}
+
+    tracks = list(
+        db.scalars(
+            select(Track)
+            .options(
+                selectinload(Track.composer_links),
+                selectinload(Track.external_composer_links),
+                selectinload(Track.stage_assignments),
+                selectinload(Track.master_deliveries),
+            )
+            .where(
+                Track.album_id.in_(list(album_by_id.keys())),
+                Track.archived_at.is_(None),
+                Track.status.notin_([TrackStatus.COMPLETED.value, TrackStatus.REJECTED.value]),
+            )
+            .order_by(Track.updated_at.asc(), Track.id.asc())
+        ).all()
+    )
+
+    if not tracks:
+        return []
+
+    # Collect referenced user IDs for a single batch query
+    needed_user_ids: set[int] = set()
+    for a in managed_albums:
+        if a.producer_id:
+            needed_user_ids.add(a.producer_id)
+        if a.mastering_engineer_id:
+            needed_user_ids.add(a.mastering_engineer_id)
+    for t in tracks:
+        if t.submitter_id:
+            needed_user_ids.add(t.submitter_id)
+        if t.proxy_uploader_id:
+            needed_user_ids.add(t.proxy_uploader_id)
+        for cl in t.composer_links:
+            needed_user_ids.add(cl.user_id)
+        for sa in t.stage_assignments:
+            needed_user_ids.add(sa.user_id)
+
+    users_by_id: dict[int, User] = {}
+    if needed_user_ids:
+        for u in db.scalars(select(User).where(User.id.in_(needed_user_ids))).all():
+            users_by_id[u.id] = u
+
+    groups_map: dict[str, dict] = {}
+
+    def _add_blocker(
+        person_key: str,
+        *,
+        user_id: int | None,
+        display_name: str,
+        avatar_image: str | None,
+        is_external: bool,
+        item: BlockerTrackItem,
+    ) -> None:
+        entry = groups_map.get(person_key)
+        if entry is None:
+            entry = {
+                "person_key": person_key,
+                "user_id": user_id,
+                "display_name": display_name,
+                "avatar_image": avatar_image,
+                "is_external": is_external,
+                "items": [],
+                "seen_tracks": set(),
+            }
+            groups_map[person_key] = entry
+        if item.track_id not in entry["seen_tracks"]:
+            entry["seen_tracks"].add(item.track_id)
+            entry["items"].append(item)
+
+    def _add_user_blocker(uid: int | None, item: BlockerTrackItem) -> None:
+        if uid is not None and uid in users_by_id:
+            u = users_by_id[uid]
+            _add_blocker(
+                f"user:{u.id}",
+                user_id=u.id,
+                display_name=u.display_name,
+                avatar_image=u.avatar_image,
+                is_external=False,
+                item=item,
+            )
+        else:
+            _add_blocker(
+                "unassigned",
+                user_id=None,
+                display_name="",
+                avatar_image=None,
+                is_external=False,
+                item=item,
+            )
+
+    def _add_composer_blockers(track: Track, item: BlockerTrackItem) -> None:
+        platform_ids = [cl.user_id for cl in track.composer_links]
+        if not platform_ids and track.submitter_id:
+            platform_ids = [track.submitter_id]
+        if platform_ids:
+            for uid in platform_ids:
+                _add_user_blocker(uid, item)
+            return
+        ext_names = [ec.name for ec in track.external_composer_links if ec.name]
+        if not ext_names and track.external_submitter_name:
+            ext_names = [track.external_submitter_name]
+        if ext_names:
+            for name in ext_names:
+                _add_blocker(
+                    f"external:{name.lower()}",
+                    user_id=None,
+                    display_name=name,
+                    avatar_image=None,
+                    is_external=True,
+                    item=item,
+                )
+            return
+        _add_user_blocker(track.proxy_uploader_id, item)
+
+    for track in tracks:
+        album = album_by_id[track.album_id]
+        config = config_by_album[track.album_id]
+        step = get_current_step(config, track)
+        stage_label = step.label if step is not None else track.status
+
+        def _make_item(reason_key: str) -> BlockerTrackItem:
+            return BlockerTrackItem(
+                track_id=track.id,
+                track_title=track.title,
+                track_number=track.track_number,
+                album_id=album.id,
+                album_title=album.title,
+                status=track.status,
+                stage_label=stage_label,
+                reason_key=reason_key,
+                updated_at=track.updated_at,
+            )
+
+        if step is None:
+            _add_user_blocker(album.producer_id, _make_item("producer_action"))
+            continue
+
+        is_final_review = step.ui_variant == "final_review" or step.id == "final_review"
+        if is_final_review:
+            delivery = latest_current_cycle_master_delivery(track)
+            item = _make_item("final_review")
+            if delivery is None or delivery.producer_approved_at is None:
+                _add_user_blocker(album.producer_id, item)
+            if delivery is None or delivery.submitter_approved_at is None:
+                _add_composer_blockers(track, item)
+            continue
+
+        if step.type == "review":
+            active_assignments = [
+                sa
+                for sa in track.stage_assignments
+                if sa.stage_id == step.id
+                and sa.status in {StageAssignmentStatus.PENDING, StageAssignmentStatus.COMPLETED}
+            ]
+            if not active_assignments:
+                _add_user_blocker(album.producer_id, _make_item("assign_reviewer"))
+            else:
+                pending = [sa for sa in active_assignments if sa.status == StageAssignmentStatus.PENDING]
+                if pending:
+                    item = _make_item("peer_review")
+                    for sa in pending:
+                        _add_user_blocker(sa.user_id, item)
+                else:
+                    _add_user_blocker(album.producer_id, _make_item("producer_action"))
+            continue
+
+        if step.type == "revision":
+            if step.assignee_user_id is not None:
+                _add_user_blocker(step.assignee_user_id, _make_item("revision"))
+            elif step.assignee_role == "mastering_engineer":
+                _add_user_blocker(album.mastering_engineer_id, _make_item("mastering"))
+            else:
+                _add_composer_blockers(track, _make_item("revision"))
+            continue
+
+        if step.type == "delivery":
+            assignee_id = step.assignee_user_id or album.mastering_engineer_id
+            _add_user_blocker(assignee_id, _make_item("mastering"))
+            continue
+
+        # Default approval step (intake, producer_gate, custom approval)
+        assignee_id = step.assignee_user_id or album.producer_id
+        _add_user_blocker(assignee_id, _make_item("producer_action"))
+
+    result = [
+        BlockerPersonGroup(
+            person_key=entry["person_key"],
+            user_id=entry["user_id"],
+            display_name=entry["display_name"],
+            avatar_image=entry["avatar_image"],
+            is_external=entry["is_external"],
+            track_count=len(entry["items"]),
+            items=sorted(entry["items"], key=lambda it: (it.updated_at, it.track_id)),
+        )
+        for entry in groups_map.values()
+        if entry["items"]
+    ]
+    result.sort(key=lambda g: (-g.track_count, g.display_name.lower()))
+    return result
 
 
 @router.get("/{album_id}/composer-candidates", response_model=list[ComposerAccountRead])
@@ -537,6 +788,7 @@ def _album_to_read(
         circle_id=album.circle_id,
         circle_name=album.circle_name,
         quick_followup_enabled=album.quick_followup_enabled,
+        auto_add_circle_members=album.auto_add_circle_members,
         genres=genres,
         cover_image=album.cover_image,
         producer_id=album.producer_id,
@@ -787,6 +1039,47 @@ def leave_album(
     db.commit()
 
 
+@router.post("/{album_id}/members/sync-circle", response_model=AlbumCircleSyncResponse)
+def sync_circle_members_to_album(
+    album_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> AlbumCircleSyncResponse:
+    """Add all current members of the album's circle to this album in one click."""
+    album = ensure_album_manager(album_id, current_user, db)
+    if album.circle_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Album does not belong to a circle.",
+        )
+
+    circle_member_ids = set(
+        db.scalars(
+            select(CircleMember.user_id).where(CircleMember.circle_id == album.circle_id)
+        ).all()
+    )
+    circle_owner_id = db.scalar(
+        select(Circle.created_by).where(Circle.id == album.circle_id)
+    )
+    if circle_owner_id is not None:
+        circle_member_ids.add(circle_owner_id)
+
+    existing_member_ids = {m.user_id for m in album.members}
+    missing_ids = sorted(circle_member_ids - existing_member_ids)
+    for uid in missing_ids:
+        db.add(AlbumMember(album_id=album.id, user_id=uid))
+
+    if missing_ids:
+        db.commit()
+        db.refresh(album)
+
+    return AlbumCircleSyncResponse(
+        added_count=len(missing_ids),
+        total_member_count=len(album.members),
+        album=_read_album_with_summary(album, db, current_user),
+    )
+
+
 @router.patch("/{album_id}/deadlines", response_model=AlbumRead)
 def update_deadlines(
     album_id: int,
@@ -827,6 +1120,8 @@ def update_album_metadata(
         album.circle_name = payload.circle_name
     if "quick_followup_enabled" in updated_fields and payload.quick_followup_enabled is not None:
         album.quick_followup_enabled = payload.quick_followup_enabled
+    if "auto_add_circle_members" in updated_fields and payload.auto_add_circle_members is not None:
+        album.auto_add_circle_members = payload.auto_add_circle_members
     if "genres" in updated_fields:
         album.genres = json.dumps(payload.genres, ensure_ascii=False) if payload.genres else None
     db.commit()
@@ -1119,6 +1414,8 @@ class ExportArtifact:
     album_id: int
     file_path: str
     created_at: float
+    allow_mastering_engineer: bool = False
+    filename_suffix: str = ""
 
 
 _export_temp_store: dict[str, ExportArtifact] = {}
@@ -1395,6 +1692,212 @@ async def export_album_stream(
     )
 
 
+@router.get("/{album_id}/export-sources/stream")
+async def export_album_sources_stream(
+    album_id: int,
+    track_ids: list[int] | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """SSE endpoint for mastering engineers and album managers to batch-export raw source audio."""
+    album = db.get(Album, album_id)
+    if album is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Album not found.")
+    if not (is_album_manager(album, current_user, db) or current_user.id == album.mastering_engineer_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the album manager or mastering engineer can export source files.",
+        )
+
+    config = parse_workflow_config(album)
+    all_tracks = list(
+        db.scalars(
+            select(Track)
+            .options(selectinload(Track.source_versions))
+            .where(
+                Track.album_id == album_id,
+                Track.archived_at.is_(None),
+                Track.status != TrackStatus.REJECTED,
+            )
+            .order_by(Track.track_number.asc().nulls_last(), Track.id)
+        ).all()
+    )
+
+    if track_ids is not None:
+        selected_set = set(track_ids)
+        candidate_tracks = [t for t in all_tracks if t.id in selected_set]
+    else:
+        candidate_tracks = []
+        for t in all_tracks:
+            step = get_current_step(config, t)
+            if (step is not None and target_is_mastering_related(step)) or t.status in {
+                "mastering",
+                "mastering_revision",
+                TrackStatus.FINAL_REVIEW.value,
+            }:
+                candidate_tracks.append(t)
+
+    track_snapshots: list[dict] = []
+    for track in candidate_tracks:
+        file_path = track.file_path
+        storage_backend = track.storage_backend or "local"
+        if not file_path:
+            for sv in reversed(track.source_versions):
+                if sv.source_kind == "file" and sv.file_path:
+                    file_path = sv.file_path
+                    storage_backend = sv.storage_backend or "local"
+                    break
+        if not file_path:
+            continue
+        track_snapshots.append({
+            "track_id": track.id,
+            "title": track.title,
+            "artist": track.artist,
+            "track_number": track.track_number,
+            "version": track.version,
+            "status": track.status,
+            "mastering_notes": track.mastering_notes,
+            "file_path": file_path,
+            "storage_backend": storage_backend,
+        })
+
+    if not track_snapshots:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No playable source files to export.",
+        )
+
+    album_title = album.title
+    total_tracks = len(track_snapshots)
+    upload_dir = settings.get_upload_path()
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        yield _sse_event({"type": "start", "total": total_tracks})
+        _cleanup_expired_exports()
+
+        manifest_entries: list[dict] = []
+        zip_entries: list[tuple[str, Path, bool]] = []
+        used_names: set[str] = set()
+
+        try:
+            for idx, snap in enumerate(track_snapshots):
+                num = snap["track_number"] or (idx + 1)
+                safe_title = snap["title"].replace("/", "_").replace("\\", "_")
+                step_label = "downloading" if snap["storage_backend"] == "r2" else "reading"
+                yield _sse_event({
+                    "type": "track_progress",
+                    "index": idx + 1,
+                    "total": total_tracks,
+                    "title": snap["title"],
+                    "step": step_label,
+                })
+
+                class _FakeSource:
+                    file_path = snap["file_path"]
+                    storage_backend = snap["storage_backend"]
+
+                try:
+                    src_path, is_temp_src = await asyncio.to_thread(
+                        _resolve_delivery_file, _FakeSource(), upload_dir
+                    )
+                except Exception:
+                    logger.warning("Failed to resolve source file for track %s", snap["title"], exc_info=True)
+                    yield _sse_event({
+                        "type": "track_skipped",
+                        "index": idx + 1,
+                        "total": total_tracks,
+                        "title": snap["title"],
+                    })
+                    continue
+
+                if not src_path.exists():
+                    yield _sse_event({
+                        "type": "track_skipped",
+                        "index": idx + 1,
+                        "total": total_tracks,
+                        "title": snap["title"],
+                    })
+                    continue
+
+                ext = src_path.suffix
+                base_name = f"{num:02d}_{safe_title}_v{snap['version']}"
+                zip_name = f"{base_name}{ext}"
+                suffix_counter = 2
+                while zip_name in used_names:
+                    zip_name = f"{base_name}_{suffix_counter}{ext}"
+                    suffix_counter += 1
+                used_names.add(zip_name)
+
+                zip_entries.append((zip_name, src_path, is_temp_src))
+                manifest_entries.append({
+                    "track_id": snap["track_id"],
+                    "track_number": snap["track_number"],
+                    "title": snap["title"],
+                    "artist": snap["artist"],
+                    "version": snap["version"],
+                    "status": snap["status"],
+                    "mastering_notes": snap["mastering_notes"],
+                    "file": zip_name,
+                })
+
+                yield _sse_event({
+                    "type": "track_done",
+                    "index": idx + 1,
+                    "total": total_tracks,
+                    "title": snap["title"],
+                })
+
+            yield _sse_event({"type": "zipping", "total": total_tracks})
+
+            def _build_zip() -> str:
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for zip_name, local_path, _ in zip_entries:
+                        zf.write(str(local_path), zip_name)
+                    manifest = json.dumps(
+                        {"album": album_title, "kind": "sources", "tracks": manifest_entries},
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                    zf.writestr("manifest.json", manifest)
+
+                download_id = uuid.uuid4().hex
+                safe_album = album_title.replace(" ", "_").replace("/", "_").replace("\\", "_")
+                tmp_path = Path(tempfile.gettempdir()) / f"export_sources_{download_id}_{safe_album}.zip"
+                tmp_path.write_bytes(buf.getvalue())
+                artifact = ExportArtifact(
+                    album_id=album_id,
+                    file_path=str(tmp_path),
+                    created_at=time.time(),
+                    allow_mastering_engineer=True,
+                    filename_suffix="_sources",
+                )
+                with _export_temp_store_lock:
+                    _export_temp_store[download_id] = artifact
+                return download_id
+
+            download_id = await asyncio.to_thread(_build_zip)
+            yield _sse_event({
+                "type": "complete",
+                "download_id": download_id,
+                "total": total_tracks,
+                "processed": len(zip_entries),
+            })
+        except Exception:
+            logger.error("Source export stream error for album %s", album_id, exc_info=True)
+            yield _sse_event({"type": "error", "message": "Source export failed unexpectedly."})
+        finally:
+            for _, local_path, is_temp in zip_entries:
+                if is_temp:
+                    Path(local_path).unlink(missing_ok=True)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @router.get("/{album_id}/export/download/{download_id}")
 async def export_album_download(
     album_id: int,
@@ -1403,15 +1906,31 @@ async def export_album_download(
     current_user: User = Depends(get_current_user),
 ):
     """Download a completed export ZIP by its temporary download ID."""
-    album = ensure_album_manager(album_id, current_user, db)
+    album = db.get(Album, album_id)
+    if album is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Album not found.")
     _cleanup_expired_exports()
+
+    is_manager = is_album_manager(album, current_user, db)
+    is_me = current_user.id == album.mastering_engineer_id
+    if not (is_manager or is_me):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to download this export.",
+        )
 
     with _export_temp_store_lock:
         artifact = _export_temp_store.get(download_id)
         if artifact is None or artifact.album_id != album_id:
             raise HTTPException(status_code=404, detail="Export not found or expired.")
+        if not is_manager and not artifact.allow_mastering_engineer:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only album managers can download master exports.",
+            )
 
         file_path = artifact.file_path
+        filename_suffix = artifact.filename_suffix
         if not Path(file_path).exists():
             _export_temp_store.pop(download_id, None)
             raise HTTPException(status_code=404, detail="Export file not found.")
@@ -1431,7 +1950,7 @@ async def export_album_download(
     return StreamingResponse(
         _stream_and_cleanup(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{safe_title}.zip"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_title}{filename_suffix}.zip"'},
     )
 
 

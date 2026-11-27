@@ -22,6 +22,7 @@ from app.models.stage_assignment import StageAssignment
 from app.models.track import RejectionMode, Track, TrackStatus
 from app.models.track_composer import TrackComposer, TrackExternalComposer
 from app.models.track_playback_preference import TrackPlaybackPreference
+from app.models.track_share_link import TrackShareLink
 from app.models.track_source_version import TrackSourceVersion
 from app.models.user import User
 from app.models.webhook_delivery import WebhookDelivery
@@ -63,6 +64,7 @@ __all__ = [
     "TrackComposer",
     "TrackExternalComposer",
     "TrackPlaybackPreference",
+    "TrackShareLink",
     "TrackDiscussion",
     "TrackDiscussionAudio",
     "TrackDiscussionImage",
