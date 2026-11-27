@@ -80,13 +80,6 @@ def _start_uploaded_track_through_mastering(client, factory, auth_headers):
     assert intake["status"] == "peer_review"
     assert intake["peer_reviewer_id"] == reviewer.id
 
-    checklist = client.post(
-        f"/api/tracks/{track_id}/checklist",
-        headers=auth_headers(reviewer),
-        json={"items": [{"label": "Balance", "passed": True}]},
-    )
-    assert checklist.status_code == 201, checklist.text
-
     peer_review = _transition(client, auth_headers, track_id, reviewer, "pass")
     assert peer_review["status"] == "producer_gate"
 
@@ -147,7 +140,7 @@ def test_reviewer_candidates_for_circle_bound_album(client, db_session, factory,
     # The album producer is NOT a circle member: they must not appear as a
     # reviewer candidate, matching assign-reviewer validation.
     mastering = factory.user(role="mastering_engineer")
-    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter], checklist_enabled=False)
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter])
     album.circle_id = circle_id
     track = factory.track(album=album, submitter=submitter, status="peer_review")
     db_session.commit()
@@ -176,7 +169,6 @@ def test_reviewer_candidates_for_standalone_album(client, db_session, factory, a
         producer=producer,
         mastering_engineer=mastering,
         members=[member, submitter],
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="peer_review")
     db_session.commit()
@@ -195,7 +187,7 @@ def test_reviewer_candidates_requires_album_manager(client, db_session, factory,
     mastering = factory.user(role="mastering_engineer")
     submitter = factory.user(username="submitter")
     outsider = factory.user(username="outsider")
-    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter], checklist_enabled=False)
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter])
     track = factory.track(album=album, submitter=submitter, status="peer_review")
     db_session.commit()
 
@@ -230,7 +222,6 @@ def _create_progress_circle_album(client, db_session, factory, auth_headers, *, 
         mastering_engineer=mastering,
         members=[submitter],
         workflow_config=workflow_config,
-        checklist_enabled=False,
     )
     album.circle_id = circle_id
     track = factory.track(album=album, submitter=submitter, status=track_status)
@@ -1740,7 +1731,7 @@ def test_get_track_detail(client, factory, auth_headers):
     body = response.json()
     assert body["track"]["id"] == track.id
     assert "issues" in body
-    assert "checklist_items" in body
+    assert "checklist_items" not in body
     assert "events" in body
     assert "source_versions" in body
 
@@ -1749,43 +1740,6 @@ def test_get_track_not_found(client, factory, auth_headers):
     user = factory.user()
     response = client.get("/api/tracks/99999", headers=auth_headers(user))
     assert response.status_code == 404
-
-
-def test_peer_review_transition_skips_checklist_gate_when_album_checklist_disabled(client, factory, auth_headers):
-    producer = factory.user(role="producer")
-    mastering = factory.user(role="mastering_engineer")
-    submitter = factory.user()
-    reviewer = factory.user(username="reviewer")
-    album = factory.album(
-        producer=producer,
-        mastering_engineer=mastering,
-        members=[submitter, reviewer],
-        checklist_enabled=False,
-    )
-    track = factory.track(
-        album=album,
-        submitter=submitter,
-        status="peer_review",
-        peer_reviewer=reviewer,
-    )
-    factory.session.add(
-        StageAssignment(
-            track_id=track.id,
-            stage_id="peer_review",
-            user_id=reviewer.id,
-            status="pending",
-        )
-    )
-    factory.session.commit()
-
-    response = client.post(
-        f"/api/tracks/{track.id}/workflow/transition",
-        headers=auth_headers(reviewer),
-        json={"decision": "pass"},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["status"] == "producer_gate"
 
 
 def test_upload_source_version_from_peer_revision(client, db_session, factory, auth_headers):
@@ -2983,7 +2937,6 @@ def test_first_revision_request_keeps_suggestion_until_direct_action(client, db_
         producer=producer,
         mastering_engineer=mastering,
         members=[submitter, reviewer_a, reviewer_b],
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="submitted", peer_reviewer=None)
 
@@ -3111,7 +3064,6 @@ def test_completed_revision_suggestion_can_trigger_after_policy_enabled(client, 
         producer=producer,
         mastering_engineer=mastering,
         members=[submitter, reviewer_a, reviewer_b],
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=None)
     now = datetime.now(timezone.utc)
@@ -3190,7 +3142,6 @@ def test_completed_pass_cannot_trigger_direct_revision_request(client, db_sessio
         producer=producer,
         mastering_engineer=mastering,
         members=[submitter, reviewer_a, reviewer_b],
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=None)
     now = datetime.now(timezone.utc)
@@ -3368,9 +3319,6 @@ def test_producer_can_participate_in_peer_review_and_still_use_producer_gate(cli
         StageAssignment(track_id=track.id, stage_id="peer_review", user_id=reviewer.id, status="pending", assigned_at=now),
     ])
     db_session.commit()
-
-    factory.checklist(track=track, reviewer=producer, source_version_id=source_version.id, label="Balance", passed=True)
-    factory.checklist(track=track, reviewer=reviewer, source_version_id=source_version.id, label="Balance", passed=True)
 
     producer_review = client.post(
         f"/api/tracks/{track.id}/workflow/transition",

@@ -102,16 +102,6 @@ from app.schemas.issue import (
     IssueBatchUpdate,
 )
 
-from app.schemas.checklist import (
-    ChecklistTemplateItem,
-    ChecklistTemplateRead,
-    ChecklistTemplateUpdate,
-    ChecklistItemBase,
-    ChecklistItemRead,
-    ChecklistSubmit,
-    ChecklistDraftRead,
-)
-
 from app.schemas.workflow import (
     WorkflowEventRead,
     WorkflowTransitionRequest,
@@ -246,13 +236,6 @@ __all__ = [
     "CommentRead",
     "IssueDetail",
     "IssueBatchUpdate",
-    "ChecklistTemplateItem",
-    "ChecklistTemplateRead",
-    "ChecklistTemplateUpdate",
-    "ChecklistItemBase",
-    "ChecklistItemRead",
-    "ChecklistSubmit",
-    "ChecklistDraftRead",
     "WorkflowEventRead",
     "WorkflowTransitionRequest",
     "WorkflowTransitionOption",

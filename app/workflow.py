@@ -56,7 +56,6 @@ from app.track_permissions import (
 )
 from app.track_serializers import (
     TRACK_DETAIL_DISCUSSION_SEED_SIZE,
-    build_checklist_read,
     build_comment_read,
     build_event_read,
     build_issue_detail,

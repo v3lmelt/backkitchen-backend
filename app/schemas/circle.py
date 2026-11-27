@@ -24,7 +24,7 @@ class CircleBase(BaseModel):
 
 
 class CircleCreate(CircleBase):
-    default_checklist_enabled: bool = False
+    pass
 
 
 
@@ -32,7 +32,6 @@ class CircleUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = None
     website: str | None = Field(default=None, max_length=200)
-    default_checklist_enabled: bool | None = None
 
 
 class CircleMemberRoleUpdate(BaseModel):
@@ -42,7 +41,6 @@ class CircleMemberRoleUpdate(BaseModel):
 class CircleRead(CircleBase):
     id: int
     logo_url: str | None = None
-    default_checklist_enabled: bool
     created_by: int
     created_at: datetime
     members: list[CircleMemberRead] = []
@@ -55,7 +53,6 @@ class CircleSummary(BaseModel):
     name: str
     description: str | None = None
     logo_url: str | None = None
-    default_checklist_enabled: bool
     created_by: int
     member_count: int = 0
     viewer_can_create_album: bool = False

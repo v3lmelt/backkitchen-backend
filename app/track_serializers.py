@@ -13,7 +13,6 @@ from sqlalchemy.orm import Session, selectinload
 from app.circle_permissions import is_album_manager
 from app.mentions import build_mention_candidates
 from app.models.album import Album
-from app.models.checklist import ChecklistItem
 from app.models.comment import Comment
 from app.models.discussion import TrackDiscussion
 from app.models.issue import Issue
@@ -26,7 +25,6 @@ from app.models.track_source_version import TrackSourceVersion
 from app.models.user import User
 from app.models.workflow_event import WorkflowEvent
 from app.schemas.schemas import (
-    ChecklistItemRead,
     CommentAudioRead,
     CommentImageRead,
     CommentRead,
@@ -325,7 +323,6 @@ def build_track_read(
         title=track.title,
         artist=None if anonymize else track.artist,
         album_id=track.album_id,
-        album_checklist_enabled=album.checklist_enabled,
         bpm=track.bpm,
         original_title=track.original_title,
         original_artist=track.original_artist,
@@ -595,10 +592,6 @@ def build_issue_detail_for_user(issue: Issue, track: Track, user: User, db: Sess
     return IssueDetail(**issue_read.model_dump(), comments=comments)
 
 
-def build_checklist_read(item: ChecklistItem) -> ChecklistItemRead:
-    return ChecklistItemRead.model_validate(item)
-
-
 @dataclass(frozen=True)
 class IssueEventAudience:
     album: Album
@@ -678,7 +671,6 @@ def build_track_detail(track: Track, user: User, db: Session) -> TrackDetailResp
             selectinload(Track.workflow_events),
             selectinload(Track.source_versions),
             selectinload(Track.master_deliveries),
-            selectinload(Track.checklist_items),
             selectinload(Track.composer_links),
             selectinload(Track.external_composer_links),
             selectinload(Track.submitter),
@@ -744,12 +736,6 @@ def build_track_detail(track: Track, user: User, db: Session) -> TrackDetailResp
             master_delivery_metadata=master_delivery_metadata,
         )
         for issue in sorted(visible_issues, key=lambda row: (row.created_at, row.id))
-    ]
-    current_source = current_source_version(track)
-    checklist_items = [
-        build_checklist_read(item)
-        for item in track.checklist_items
-        if current_source is None or item.source_version_id == current_source.id
     ]
     event_audience = IssueEventAudience(
         album=album,
@@ -827,7 +813,6 @@ def build_track_detail(track: Track, user: User, db: Session) -> TrackDetailResp
     return TrackDetailResponse(
         track=track_read,
         issues=issues,
-        checklist_items=checklist_items,
         events=events,
         source_versions=[item for v in track.source_versions if (item := _source_version_read(v)) is not None],
         master_deliveries=(

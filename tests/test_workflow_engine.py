@@ -290,7 +290,6 @@ def test_fixed_review_requires_all_actual_assignees_before_final_decision(
         mastering_engineer=mastering,
         members=[submitter, reviewer_a, reviewer_b],
         workflow_config=workflow_config,
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=None)
     step = parse_workflow_config(album)["steps"][0]
@@ -371,7 +370,6 @@ def test_fixed_review_allows_producer_as_assigned_reviewer(
         mastering_engineer=mastering,
         members=[submitter, reviewer],
         workflow_config=workflow_config,
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="intake", peer_reviewer=None)
 
@@ -440,7 +438,6 @@ def test_execute_reopen_to_fixed_review_reopens_target_assignments(
         mastering_engineer=mastering,
         members=[submitter, reviewer_a, reviewer_b],
         workflow_config=workflow_config,
-        checklist_enabled=False,
     )
     track = factory.track(
         album=album,
@@ -540,7 +537,6 @@ def test_prepare_review_assignments_reopens_one_canonical_assignment_per_reviewe
         mastering_engineer=mastering,
         members=[submitter, reviewer_a, reviewer_b],
         workflow_config=workflow_config,
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=reviewer_a)
     old_time = datetime.now(timezone.utc) - timedelta(days=2)
@@ -643,7 +639,6 @@ def test_multi_reviewer_assignments_do_not_allow_early_review_finalization(
         mastering_engineer=mastering,
         members=[submitter, reviewer_a, reviewer_b],
         workflow_config=workflow_config,
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=reviewer_a)
     new_time = datetime.now(timezone.utc)
@@ -830,7 +825,6 @@ def test_review_transition_preserves_pending_discussion_issues(monkeypatch, db_s
         producer=producer,
         mastering_engineer=mastering,
         members=[submitter, reviewer],
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=reviewer)
     issue = factory.issue(
@@ -1107,14 +1101,6 @@ def test_execute_reopen_to_final_review_keeps_cycle_and_only_clears_approvals(
         version=3,
         workflow_cycle=2,
     )
-    source_version = track.source_versions[-1]
-    checklist = factory.checklist(
-        track=track,
-        reviewer=reviewer,
-        source_version_id=source_version.id,
-        label="Balance",
-        passed=True,
-    )
     delivery = factory.master_delivery(
         track=track,
         uploaded_by=mastering,
@@ -1138,7 +1124,6 @@ def test_execute_reopen_to_final_review_keeps_cycle_and_only_clears_approvals(
     assert delivery.producer_approved_at is None
     assert delivery.submitter_approved_at is None
     assert db_session.get(MasterDelivery, delivery.id) is not None
-    assert db_session.get(type(checklist), checklist.id) is not None
 
 
 def test_can_act_allows_delivery_deliver_for_step_actor(factory):
@@ -1197,7 +1182,6 @@ def test_notify_transition_to_review_step_notifies_all_assigned_reviewers(monkey
         mastering_engineer=mastering,
         members=[submitter, reviewer_a, reviewer_b],
         workflow_config=workflow_config,
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="intake")
 

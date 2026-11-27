@@ -3,7 +3,6 @@ from app.models.admin_audit_log import AdminAuditLog
 from app.models.email_verification import EmailVerificationToken
 from app.models.album_member import AlbumMember
 from app.models.circle import Circle, CircleInviteCode, CircleMember
-from app.models.checklist import ChecklistItem
 from app.models.comment import Comment
 from app.models.comment_audio import CommentAudio
 from app.models.discussion import TrackDiscussion, TrackDiscussionAudio, TrackDiscussionImage
@@ -37,7 +36,6 @@ __all__ = [
     "Circle",
     "CircleInviteCode",
     "CircleMember",
-    "ChecklistItem",
     "Comment",
     "CommentAudio",
     "EditHistory",

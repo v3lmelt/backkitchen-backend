@@ -4,7 +4,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.track import RejectionMode
-from app.schemas.checklist import ChecklistItemRead
 from app.schemas.discussion import DiscussionRead, MentionCandidatesRead
 from app.schemas.issue import IssueRead
 from app.schemas.user import UserRead
@@ -145,7 +144,6 @@ class TrackRead(TrackBase):
     # composer_ids overrides TrackBase — None when the track is shown anonymised to the viewer
     composer_ids: list[int] | None = None
     id: int
-    album_checklist_enabled: bool | None = None
     track_number: int | None = None
     file_path: str | None = None
     duration: float | None = None
@@ -227,7 +225,6 @@ class SetPublicRequest(BaseModel):
 class TrackDetailResponse(BaseModel):
     track: TrackRead
     issues: list[IssueRead]
-    checklist_items: list[ChecklistItemRead]
     events: list[WorkflowEventRead]
     source_versions: list[TrackSourceVersionRead] = []
     master_deliveries: list[MasterDeliveryRead] = []

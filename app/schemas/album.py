@@ -26,7 +26,6 @@ class AlbumCreate(AlbumBase):
     catalog_number: str | None = Field(default=None, max_length=50)
     circle_id: int | None = None
     circle_name: str | None = Field(default=None, max_length=200)
-    checklist_enabled: bool | None = None
     quick_followup_enabled: bool = False
     genres: list[str] | None = None
     mastering_engineer_id: int | None = None
@@ -43,7 +42,6 @@ class AlbumMetadataUpdate(BaseModel):
     release_date: date | None = None
     catalog_number: str | None = Field(default=None, max_length=50)
     circle_name: str | None = Field(default=None, max_length=200)
-    checklist_enabled: bool | None = None
     quick_followup_enabled: bool | None = None
     genres: list[str] | None = None
 
@@ -93,7 +91,6 @@ class AlbumRead(AlbumBase):
     catalog_number: str | None = None
     circle_id: int | None = None
     circle_name: str | None = None
-    checklist_enabled: bool
     quick_followup_enabled: bool
     genres: list[str] | None = None
     cover_image: str | None = None

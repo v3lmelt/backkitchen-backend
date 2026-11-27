@@ -27,13 +27,6 @@ class Album(Base):
     circle_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     genres: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON array of strings
     cover_image: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    checklist_template: Mapped[str | None] = mapped_column(Text, nullable=True)
-    checklist_enabled: Mapped[bool] = mapped_column(
-        Boolean,
-        nullable=False,
-        default=False,
-        server_default="0",
-    )
     quick_followup_enabled: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,

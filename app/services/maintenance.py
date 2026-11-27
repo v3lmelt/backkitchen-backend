@@ -16,7 +16,6 @@ from app.database import SessionLocal
 from app.models.admin_audit_log import AdminAuditLog
 from app.models.album import ALBUM_ARCHIVE_RETENTION_DAYS, Album
 from app.models.album_member import AlbumMember
-from app.models.checklist import ChecklistItem
 from app.models.circle import Circle, CircleMember
 from app.models.invitation import Invitation
 from app.models.issue import Issue
@@ -119,8 +118,7 @@ def _backfill_workflow_data() -> None:
         ).all())
         for track in tracks_no_reviewer:
             issue_author = next((issue.author_id for issue in track.issues if issue.author_id != track.submitter_id), None)
-            checklist_reviewer = next((item.reviewer_id for item in track.checklist_items if item.reviewer_id != track.submitter_id), None)
-            track.peer_reviewer_id = issue_author or checklist_reviewer
+            track.peer_reviewer_id = issue_author
 
         # --- Issues missing workflow_cycle ---
         issues_needing = list(db.scalars(
@@ -132,25 +130,6 @@ def _backfill_workflow_data() -> None:
                 if track:
                     issue.workflow_cycle = track.workflow_cycle
 
-        # --- ChecklistItems missing workflow_cycle ---
-        checklist_items_needing = list(db.scalars(
-            select(ChecklistItem).where(or_(ChecklistItem.workflow_cycle == None, ChecklistItem.workflow_cycle == 0)).limit(_BACKFILL_BATCH_SIZE)  # noqa: E711
-        ).all())
-        if checklist_items_needing:
-            for item in checklist_items_needing:
-                track = db.get(Track, item.track_id)
-                if track:
-                    item.workflow_cycle = track.workflow_cycle
-
-        db.execute(
-            text("UPDATE albums SET checklist_enabled = 1 WHERE checklist_enabled IS NULL")
-        )
-        db.execute(
-            text(
-                "UPDATE circles SET default_checklist_enabled = 1 "
-                "WHERE default_checklist_enabled IS NULL"
-            )
-        )
         db.execute(text("UPDATE track_discussion_audios SET storage_backend = 'local' WHERE storage_backend IS NULL"))
 
         # --- Tracks missing source_versions ---

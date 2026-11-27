@@ -25,7 +25,6 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.models.album import Album
-from app.models.checklist import ChecklistItem
 from app.models.master_delivery import MasterDelivery
 from app.models.reopen_request import ReopenRequest, ReopenRequestStatus
 from app.models.stage_assignment import StageAssignment, StageAssignmentStatus
@@ -1333,30 +1332,6 @@ def execute_transition(
         detail="You are not authorised to act on this step.",
     )
 
-    if (
-        album.checklist_enabled
-        and step.type == "review"
-        and (step.ui_variant == "peer_review" or step.id == "peer_review")
-    ):
-        source_version = current_source_version(track)
-        if source_version is None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="No source version found.",
-            )
-        checklist_count = db.scalar(
-            select(func.count(ChecklistItem.id)).where(
-                ChecklistItem.track_id == track.id,
-                ChecklistItem.reviewer_id == user.id,
-                ChecklistItem.source_version_id == source_version.id,
-            )
-        )
-        if not checklist_count:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Submit the peer review checklist before finishing the review.",
-            )
-
     if step.flexible_review:
         if pending_assignment is None:
             raise HTTPException(status_code=409, detail="You have already completed this review.")
@@ -1486,15 +1461,6 @@ def _finish_transition(db: Session, album: Album, track: Track, user: User, conf
         # Only fall through to fresh assignment if the target step never had
         # an assignment history (edge case, shouldn't happen in practice).
         if decision.startswith("reject_to_") and target_step.type == "review":
-            # Clear stale checklist items so reviewers start fresh.
-            source = current_source_version(track)
-            if source is not None:
-                db.execute(
-                    delete(ChecklistItem).where(
-                        ChecklistItem.track_id == track.id,
-                        ChecklistItem.source_version_id == source.id,
-                    )
-                )
             prepare_review_assignments_for_stage_entry(
                 db,
                 album,
@@ -1826,17 +1792,6 @@ def _collect_reopen_resets(
             if stage_labels:
                 resets.append(f"stage_assignments:{stage_labels}")
 
-    # Checklist items — only cleared when starting a new cycle
-    if new_cycle:
-        checklist_count = db.scalar(
-            select(func.count()).select_from(ChecklistItem).where(
-                ChecklistItem.track_id == track.id,
-                ChecklistItem.workflow_cycle == track.workflow_cycle,
-            )
-        ) or 0
-        if checklist_count:
-            resets.append("checklist_items")
-
     # Master delivery approval timestamps
     approval_count = db.scalar(
         select(func.count()).select_from(MasterDelivery).where(
@@ -1879,11 +1834,10 @@ def execute_reopen(
     """Reopen a completed track to a specific stage.
 
     When the target is at or before the first delivery step the
-    ``workflow_cycle`` increments (master delivery must be redone) and
-    old-cycle checklist items are deleted.  When the target is after the
-    delivery step (e.g. final_review) the cycle stays the same so the
-    existing delivery remains current — only approval timestamps are
-    cleared.
+    ``workflow_cycle`` increments (master delivery must be redone).
+    When the target is after the delivery step (e.g. final_review)
+    the cycle stays the same so the existing delivery remains current —
+    only approval timestamps are cleared.
     """
     config = parse_workflow_config(album)
     steps = get_steps(config)
@@ -1930,17 +1884,10 @@ def execute_reopen(
         )
 
     if new_cycle:
-        # 2) Clear checklist items from the old cycle
-        db.execute(
-            delete(ChecklistItem).where(
-                ChecklistItem.track_id == track.id,
-                ChecklistItem.workflow_cycle == track.workflow_cycle - 1,
-            )
-        )
-        # 3) Clear master delivery approval timestamps (old cycle)
+        # 2) Clear master delivery approval timestamps (old cycle)
         _clear_current_cycle_master_delivery_approvals(db, track, track.workflow_cycle - 1)
     else:
-        # 3) Clear master delivery approval timestamps (same cycle)
+        # 2) Clear master delivery approval timestamps (same cycle)
         _clear_current_cycle_master_delivery_approvals(db, track)
 
     db.flush()

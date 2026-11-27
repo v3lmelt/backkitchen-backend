@@ -536,7 +536,6 @@ def _album_to_read(
         catalog_number=album.catalog_number,
         circle_id=album.circle_id,
         circle_name=album.circle_name,
-        checklist_enabled=album.checklist_enabled,
         quick_followup_enabled=album.quick_followup_enabled,
         genres=genres,
         cover_image=album.cover_image,
@@ -602,11 +601,6 @@ def create_album(
     genres = payload.genres
     album = Album(**album_data, producer_id=current_user.id)
     album.circle_name = payload.circle_name or (circle.name if circle else album.circle_name)
-    album.checklist_enabled = (
-        payload.checklist_enabled
-        if payload.checklist_enabled is not None
-        else (circle.default_checklist_enabled if circle else False)
-    )
     album.deadline = payload.deadline
     album.phase_deadlines = (
         json.dumps(payload.phase_deadlines, ensure_ascii=False)
@@ -831,8 +825,6 @@ def update_album_metadata(
         album.catalog_number = payload.catalog_number
     if "circle_name" in updated_fields:
         album.circle_name = payload.circle_name
-    if "checklist_enabled" in updated_fields and payload.checklist_enabled is not None:
-        album.checklist_enabled = payload.checklist_enabled
     if "quick_followup_enabled" in updated_fields and payload.quick_followup_enabled is not None:
         album.quick_followup_enabled = payload.quick_followup_enabled
     if "genres" in updated_fields:

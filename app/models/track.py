@@ -120,9 +120,6 @@ class Track(Base):
     issues: Mapped[list["Issue"]] = relationship(  # noqa: F821
         "Issue", back_populates="track", cascade="all, delete-orphan"
     )
-    checklist_items: Mapped[list["ChecklistItem"]] = relationship(  # noqa: F821
-        "ChecklistItem", back_populates="track", cascade="all, delete-orphan"
-    )
     source_versions: Mapped[list["TrackSourceVersion"]] = relationship(  # noqa: F821
         "TrackSourceVersion",
         back_populates="track",

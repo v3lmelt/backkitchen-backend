@@ -354,7 +354,6 @@ def test_admin_force_status_prepares_review_assignments_without_duplicate_active
         mastering_engineer=mastering,
         members=[submitter, reviewer_a, reviewer_b],
         workflow_config=workflow_config,
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="mastering", peer_reviewer=reviewer_a)
     now = datetime.now(timezone.utc)
@@ -418,7 +417,6 @@ def test_admin_reassign_cancels_completed_and_pending_assignments_before_new_ass
         producer=producer,
         mastering_engineer=mastering,
         members=[submitter, reviewer_a, reviewer_b],
-        checklist_enabled=False,
     )
     track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=reviewer_a)
     now = datetime.now(timezone.utc)
@@ -492,7 +490,6 @@ def test_admin_track_actions_accept_missing_or_blank_reasons(
         producer=producer,
         mastering_engineer=mastering,
         members=[submitter, reviewer],
-        checklist_enabled=False,
     )
 
     force_track = factory.track(album=album, submitter=submitter, status="intake")

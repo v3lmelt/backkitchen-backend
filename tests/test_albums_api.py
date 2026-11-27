@@ -45,7 +45,7 @@ def test_create_album(client, factory, auth_headers):
     assert body["title"] == "My Album"
     assert body["circle_id"] == circle_response.json()["id"]
     assert body["producer_id"] == user.id
-    assert body["checklist_enabled"] is False
+    assert "checklist_enabled" not in body
     assert any(m["user_id"] == user.id for m in body["members"])
 
 
@@ -70,72 +70,6 @@ def test_create_album_rejects_inaccessible_circle(client, db_session, factory, a
     assert db_session.query(Album).count() == 0
 
 
-def test_create_album_accepts_explicit_checklist_override(client, factory, auth_headers):
-    user = factory.user(role="producer")
-    circle_response = client.post(
-        "/api/circles",
-        headers=auth_headers(user),
-        json={"name": "Checklist Circle", "description": "desc"},
-    )
-    assert circle_response.status_code == 201
-
-    response = client.post(
-        "/api/albums",
-        headers=auth_headers(user),
-        json={"title": "Checklist Album", "circle_id": circle_response.json()["id"], "checklist_enabled": True},
-    )
-
-    assert response.status_code == 201
-    assert response.json()["checklist_enabled"] is True
-
-
-def test_create_album_inherits_circle_default_checklist_flag(client, factory, auth_headers):
-    producer = factory.user(role="producer")
-
-    circle_response = client.post(
-        "/api/circles",
-        headers=auth_headers(producer),
-        json={"name": "Checklist Off Circle", "description": "desc", "default_checklist_enabled": False},
-    )
-    assert circle_response.status_code == 201
-
-    response = client.post(
-        "/api/albums",
-        headers=auth_headers(producer),
-        json={"title": "Inherited Album", "circle_id": circle_response.json()["id"]},
-    )
-
-    assert response.status_code == 201
-    assert response.json()["checklist_enabled"] is False
-
-
-def test_update_album_metadata_can_toggle_checklist_enabled(client, db_session, factory, auth_headers):
-    producer = factory.user(role="producer")
-    mastering = factory.user(role="mastering_engineer")
-    album = factory.album(producer=producer, mastering_engineer=mastering, checklist_enabled=True)
-    album.description = "Detailed production notes"
-    album.release_date = date(2026, 6, 1)
-    album.catalog_number = "BK-001"
-    album.circle_name = "Back Kitchen"
-    album.genres = json.dumps(["ambient", "vocal"], ensure_ascii=False)
-    db_session.commit()
-
-    response = client.patch(
-        f"/api/albums/{album.id}/metadata",
-        headers=auth_headers(producer),
-        json={"checklist_enabled": False},
-    )
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["checklist_enabled"] is False
-    assert body["description"] == "Detailed production notes"
-    assert body["release_date"] == "2026-06-01"
-    assert body["catalog_number"] == "BK-001"
-    assert body["circle_name"] == "Back Kitchen"
-    assert body["genres"] == ["ambient", "vocal"]
-
-
 def test_update_album_metadata_can_toggle_quick_followup_without_clearing_fields(
     client, db_session, factory, auth_headers
 ):
@@ -144,7 +78,6 @@ def test_update_album_metadata_can_toggle_quick_followup_without_clearing_fields
     album = factory.album(
         producer=producer,
         mastering_engineer=mastering,
-        checklist_enabled=False,
         quick_followup_enabled=False,
     )
     album.description = "Keep this description"
@@ -163,7 +96,7 @@ def test_update_album_metadata_can_toggle_quick_followup_without_clearing_fields
     assert response.status_code == 200
     body = response.json()
     assert body["quick_followup_enabled"] is True
-    assert body["checklist_enabled"] is False
+    assert "checklist_enabled" not in body
     assert body["description"] == "Keep this description"
     assert body["release_date"] == "2026-07-02"
     assert body["catalog_number"] == "BK-002"

@@ -19,7 +19,6 @@ from app.config import settings
 from app.database import Base, get_db
 from app.models.album import Album
 from app.models.album_member import AlbumMember
-from app.models.checklist import ChecklistItem
 from app.models.issue import Issue, IssueMarker, IssuePhase, IssueSeverity, IssueStatus, MarkerType
 from app.models.master_delivery import MasterDelivery
 from app.models.track import RejectionMode, Track
@@ -28,7 +27,7 @@ from app.models.track_source_version import TrackSourceVersion
 from app.models.user import User
 from app.models.invitation import Invitation
 from app.models.notification import Notification
-from app.routers import admin, albums, auth, checklists, circles, discussions, invitations, issues, notifications, tracks, users, workflow, workflow_templates
+from app.routers import admin, albums, auth, circles, discussions, invitations, issues, notifications, tracks, users, workflow, workflow_templates
 from app.security import create_access_token
 from app.services.static_uploads import PublicImageStaticFiles
 from app.workflow_defaults import DEFAULT_WORKFLOW_CONFIG
@@ -104,7 +103,6 @@ def client(
     app.include_router(albums.router)
     app.include_router(tracks.router)
     app.include_router(issues.router)
-    app.include_router(checklists.router)
     app.include_router(invitations.router)
     app.include_router(notifications.router)
     app.include_router(admin.router)
@@ -175,7 +173,6 @@ class Factory:
         members: list[User] | None = None,
         title: str | None = None,
         workflow_config: dict | None = None,
-        checklist_enabled: bool = True,
         quick_followup_enabled: bool = False,
     ) -> Album:
         effective_workflow = (
@@ -189,7 +186,6 @@ class Factory:
             cover_color="#abcdef",
             producer_id=producer.id,
             mastering_engineer_id=mastering_engineer.id,
-            checklist_enabled=checklist_enabled,
             quick_followup_enabled=quick_followup_enabled,
             workflow_config=json.dumps(effective_workflow, ensure_ascii=False),
         )
@@ -392,30 +388,6 @@ class Factory:
         self.session.commit()
         self.session.refresh(inv)
         return inv
-
-    def checklist(
-        self,
-        *,
-        track: Track,
-        reviewer: User,
-        source_version_id: int,
-        label: str = "Balance",
-        passed: bool = True,
-        note: str | None = None,
-    ) -> ChecklistItem:
-        item = ChecklistItem(
-            track_id=track.id,
-            reviewer_id=reviewer.id,
-            source_version_id=source_version_id,
-            workflow_cycle=track.workflow_cycle,
-            label=label,
-            passed=passed,
-            note=note,
-        )
-        self.session.add(item)
-        self.session.commit()
-        self.session.refresh(item)
-        return item
 
 
 @pytest.fixture

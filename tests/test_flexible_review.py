@@ -20,7 +20,7 @@ def review_case(factory, db_session):
     author = factory.user()
     reviewers = [factory.user() for _ in range(3)]
     album = factory.album(producer=producer, mastering_engineer=producer,
-                          members=[author, *reviewers], checklist_enabled=False)
+                          members=[author, *reviewers])
     track = factory.track(album=album, submitter=author, status="peer_review")
     assignments = [StageAssignment(track_id=track.id, stage_id="peer_review", user_id=u.id,
                                    status="pending") for u in reviewers[:2]]

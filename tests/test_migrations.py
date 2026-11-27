@@ -13,7 +13,7 @@ PRE_ADMIN_GOVERNANCE_REVISION = "f3a2b1c4d5e6"
 PRE_AUDIT_LOG_REVISION = "f4b5c6d7e8f9"
 PRE_TRACK_DELETE_INTEGRITY_REVISION = "n1o2p3q4r5s6"
 PRE_ASSIGNMENT_DEDUPE_REVISION = "p2q3r4s5t6u7"
-HEAD_REVISION = "merge20260919"
+HEAD_REVISION = "a1b2c3d4e5f7"
 
 
 def test_advisory_spec_migration_preserves_legacy_workflow_data(tmp_path):
@@ -433,10 +433,14 @@ def _assert_upgrade_succeeded(db_path: Path) -> None:
         circle_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(circles)").fetchall()
         }
-        assert "checklist_enabled" in album_columns
+        assert "checklist_enabled" not in album_columns
+        assert "checklist_template" not in album_columns
         assert "quick_followup_enabled" in album_columns
         assert "premaster_spec" in album_columns
-        assert "default_checklist_enabled" in circle_columns
+        assert "default_checklist_enabled" not in circle_columns
+        assert conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'checklist_items'"
+        ).fetchone() is None
         track_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()
         }
