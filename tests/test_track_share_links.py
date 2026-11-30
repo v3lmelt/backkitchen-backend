@@ -124,10 +124,21 @@ def test_share_link_lifecycle_and_privacy(client, db_session, factory, auth_head
     assert link["is_active"] is True
     assert link["allow_master"] is True
     assert link["expires_at"] is not None
+    assert link["access_count"] == 0
+    assert link["last_accessed_at"] is None
 
     # Public guest loads share view WITHOUT auth header
     public_res = client.get(f"/api/share/{token}")
     assert public_res.status_code == 200
+
+    # Read receipt incremented once on view, NOT on audio streaming
+    links_after_view = client.get(
+        f"/api/tracks/{track.id}/share-links",
+        headers=auth_headers(producer),
+    )
+    assert links_after_view.status_code == 200
+    assert links_after_view.json()[0]["access_count"] == 1
+    assert links_after_view.json()[0]["last_accessed_at"] is not None
     body = public_res.json()
     assert body["title"] == "Moonlit Tea Party"
     assert body["has_source_audio"] is True

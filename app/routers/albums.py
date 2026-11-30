@@ -29,6 +29,7 @@ from app.models.album import ALBUM_ARCHIVE_RETENTION_DAYS, Album
 from app.models.album_member import AlbumMember
 from app.models.circle import Circle, CircleMember
 from app.models.issue import Issue, IssueStatus
+from app.models.notification import Notification
 from app.models.stage_assignment import StageAssignment, StageAssignmentStatus
 from app.models.track import Track, TrackStatus
 from app.models.track_composer import TrackComposer
@@ -46,6 +47,8 @@ from app.schemas.schemas import (
     AlbumStats,
     AlbumTeamUpdate,
     BlockerPersonGroup,
+    BlockerRemindRequest,
+    BlockerRemindResponse,
     BlockerTrackItem,
     TrackOrderUpdate,
     TrackRead,
@@ -85,11 +88,13 @@ from app.workflow_user_scope import circle_workflow_user_ids, validate_circle_wo
 router = APIRouter(prefix="/api/albums", tags=["albums"])
 
 
-@router.get("/blockers", response_model=list[BlockerPersonGroup])
-def get_producer_blockers(
-    album_id: int | None = Query(default=None),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+BLOCKER_REMIND_COOLDOWN_SECONDS = 6 * 3600
+
+
+def _compute_producer_blockers(
+    album_id: int | None,
+    current_user: User,
+    db: Session,
 ) -> list[BlockerPersonGroup]:
     """Return active tracks grouped by the person currently blocking progress."""
     if album_id is not None:
@@ -296,6 +301,25 @@ def get_producer_blockers(
         assignee_id = step.assignee_user_id or album.producer_id
         _add_user_blocker(assignee_id, _make_item("producer_action"))
 
+    platform_user_ids = [
+        entry["user_id"]
+        for entry in groups_map.values()
+        if entry["items"] and entry["user_id"] is not None
+    ]
+    last_reminded_by_user: dict[int, datetime] = {}
+    if platform_user_ids:
+        rows = db.execute(
+            select(Notification.user_id, func.max(Notification.created_at))
+            .where(
+                Notification.user_id.in_(platform_user_ids),
+                Notification.type == "producer_blocker_reminder",
+            )
+            .group_by(Notification.user_id)
+        ).all()
+        for uid, ts in rows:
+            if ts is not None:
+                last_reminded_by_user[uid] = ts
+
     result = [
         BlockerPersonGroup(
             person_key=entry["person_key"],
@@ -304,6 +328,9 @@ def get_producer_blockers(
             avatar_image=entry["avatar_image"],
             is_external=entry["is_external"],
             track_count=len(entry["items"]),
+            last_reminded_at=last_reminded_by_user.get(entry["user_id"])
+            if entry["user_id"] is not None
+            else None,
             items=sorted(entry["items"], key=lambda it: (it.updated_at, it.track_id)),
         )
         for entry in groups_map.values()
@@ -311,6 +338,77 @@ def get_producer_blockers(
     ]
     result.sort(key=lambda g: (-g.track_count, g.display_name.lower()))
     return result
+
+
+@router.get("/blockers", response_model=list[BlockerPersonGroup])
+def get_producer_blockers(
+    album_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[BlockerPersonGroup]:
+    """Return active tracks grouped by the person currently blocking progress."""
+    return _compute_producer_blockers(album_id, current_user, db)
+
+
+@router.post("/blockers/remind", response_model=BlockerRemindResponse)
+def remind_blocker_person(
+    payload: BlockerRemindRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> BlockerRemindResponse:
+    """Send a rate-limited in-app reminder to a platform member holding up active tracks."""
+    if payload.user_id == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You cannot send a reminder to yourself.",
+        )
+
+    groups = _compute_producer_blockers(payload.album_id, current_user, db)
+    target_group = next(
+        (g for g in groups if not g.is_external and g.user_id == payload.user_id),
+        None,
+    )
+    if target_group is None or not target_group.items:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No active tracks are waiting on this member.",
+        )
+
+    now = datetime.now(timezone.utc)
+    if target_group.last_reminded_at is not None:
+        last_ts = target_group.last_reminded_at
+        if last_ts.tzinfo is None:
+            last_ts = last_ts.replace(tzinfo=timezone.utc)
+        elapsed = (now - last_ts).total_seconds()
+        if elapsed < BLOCKER_REMIND_COOLDOWN_SECONDS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="This member was already reminded recently. Please wait before nudging again.",
+            )
+
+    preview_titles = "、".join(item.track_title for item in target_group.items[:3])
+    if target_group.track_count > 3:
+        preview_titles += f" 等 {target_group.track_count} 首曲目"
+    first_item = target_group.items[0]
+
+    notify(
+        db,
+        [payload.user_id],
+        "producer_blocker_reminder",
+        "催办提醒",
+        f"{current_user.display_name} 提醒你及时处理：{preview_titles}",
+        related_track_id=first_item.track_id,
+        album_id=first_item.album_id,
+        background_tasks=background_tasks,
+    )
+    db.commit()
+
+    return BlockerRemindResponse(
+        reminded=True,
+        track_count=target_group.track_count,
+        last_reminded_at=now,
+    )
 
 
 @router.get("/{album_id}/composer-candidates", response_model=list[ComposerAccountRead])

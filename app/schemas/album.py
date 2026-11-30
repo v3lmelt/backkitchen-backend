@@ -185,4 +185,16 @@ class BlockerPersonGroup(BaseModel):
     avatar_image: str | None = None
     is_external: bool = False
     track_count: int
+    last_reminded_at: datetime | None = None
     items: list[BlockerTrackItem] = Field(default_factory=list)
+
+
+class BlockerRemindRequest(BaseModel):
+    user_id: int
+    album_id: int | None = None
+
+
+class BlockerRemindResponse(BaseModel):
+    reminded: bool
+    track_count: int
+    last_reminded_at: datetime

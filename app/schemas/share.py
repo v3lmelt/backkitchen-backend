@@ -19,6 +19,8 @@ class TrackShareLinkRead(BaseModel):
     allow_master: bool
     expires_at: datetime | None = None
     revoked_at: datetime | None = None
+    access_count: int = 0
+    last_accessed_at: datetime | None = None
     created_at: datetime
     is_active: bool = True
 

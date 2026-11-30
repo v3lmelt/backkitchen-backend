@@ -183,6 +183,30 @@ def test_producer_blockers_grouped_by_person(client, db_session, factory, auth_h
     assert me.id in groups
     assert groups[me.id]["items"][0]["track_id"] == t_master.id
     assert groups[me.id]["items"][0]["reason_key"] == "mastering"
+    assert groups[composer.id]["last_reminded_at"] is None
+
+    # Producer can nudge a platform member once, then hits 429 cooldown
+    remind_ok = client.post(
+        "/api/albums/blockers/remind",
+        headers=auth_headers(producer),
+        json={"user_id": composer.id},
+    )
+    assert remind_ok.status_code == 200
+    assert remind_ok.json()["reminded"] is True
+    assert remind_ok.json()["track_count"] == 1
+
+    # Second nudge within cooldown returns 429
+    remind_cooldown = client.post(
+        "/api/albums/blockers/remind",
+        headers=auth_headers(producer),
+        json={"user_id": composer.id},
+    )
+    assert remind_cooldown.status_code == 429
+
+    # Blockers response now exposes last_reminded_at
+    after_res = client.get("/api/albums/blockers", headers=auth_headers(producer))
+    after_groups = {g["user_id"]: g for g in after_res.json()}
+    assert after_groups[composer.id]["last_reminded_at"] is not None
 
 
 def test_multi_reviewer_auto_settles_without_group_finalization(client, db_session, factory, auth_headers):

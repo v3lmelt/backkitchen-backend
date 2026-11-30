@@ -54,6 +54,8 @@ from app.schemas.album import (
     AlbumCircleSyncResponse,
     BlockerTrackItem,
     BlockerPersonGroup,
+    BlockerRemindRequest,
+    BlockerRemindResponse,
 )
 
 from app.schemas.circle import (
@@ -212,6 +214,8 @@ __all__ = [
     "AlbumCircleSyncResponse",
     "BlockerTrackItem",
     "BlockerPersonGroup",
+    "BlockerRemindRequest",
+    "BlockerRemindResponse",
     "CircleMemberRead",
     "CircleBase",
     "CircleCreate",

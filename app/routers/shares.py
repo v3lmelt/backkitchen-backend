@@ -72,6 +72,8 @@ def _link_to_read(link: TrackShareLink) -> TrackShareLinkRead:
         allow_master=link.allow_master,
         expires_at=link.expires_at,
         revoked_at=link.revoked_at,
+        access_count=link.access_count or 0,
+        last_accessed_at=link.last_accessed_at,
         created_at=link.created_at,
         is_active=_is_link_active(link),
     )
@@ -313,6 +315,9 @@ def get_shared_track(
     db: Session = Depends(get_db),
 ) -> SharedTrackView:
     link, track, album = _resolve_active_share_link(token, db)
+    link.access_count = (link.access_count or 0) + 1
+    link.last_accessed_at = datetime.now(timezone.utc)
+    db.commit()
 
     source_path, _ = _playable_source(track)
     master_delivery = _shareable_master_delivery(link, track)
