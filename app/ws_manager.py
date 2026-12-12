@@ -32,17 +32,19 @@ class ConnectionManager:
         return True
 
     def disconnect(self, track_id: int, websocket: WebSocket) -> None:
-        conns = self.active_connections.get(track_id, [])
+        conns = self.active_connections.get(track_id)
+        if conns is None:
+            return
         if websocket in conns:
             conns.remove(websocket)
-            self._total_count -= 1
-        if not conns and track_id in self.active_connections:
-            del self.active_connections[track_id]
+            self._total_count = max(0, self._total_count - 1)
+        if not conns:
+            self.active_connections.pop(track_id, None)
 
     async def broadcast(self, track_id: int, message: dict) -> None:
         payload = json.dumps(message)
         dead: list[WebSocket] = []
-        for ws in self.active_connections.get(track_id, []):
+        for ws in list(self.active_connections.get(track_id, ())):
             try:
                 await ws.send_text(payload)
             except Exception as exc:  # noqa: BLE001
@@ -79,17 +81,19 @@ class UserConnectionManager:
         return True
 
     def disconnect(self, user_id: int, websocket: WebSocket) -> None:
-        conns = self.active_connections.get(user_id, [])
+        conns = self.active_connections.get(user_id)
+        if conns is None:
+            return
         if websocket in conns:
             conns.remove(websocket)
-            self._total_count -= 1
-        if not conns and user_id in self.active_connections:
-            del self.active_connections[user_id]
+            self._total_count = max(0, self._total_count - 1)
+        if not conns:
+            self.active_connections.pop(user_id, None)
 
     async def broadcast(self, user_id: int, message: dict) -> None:
         payload = json.dumps(message)
         dead: list[WebSocket] = []
-        for ws in self.active_connections.get(user_id, []):
+        for ws in list(self.active_connections.get(user_id, ())):
             try:
                 await ws.send_text(payload)
             except Exception as exc:  # noqa: BLE001

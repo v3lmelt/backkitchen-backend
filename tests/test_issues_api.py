@@ -8,6 +8,7 @@ from urllib.parse import unquote
 import pytest
 from sqlalchemy import func, select
 
+from app.models.circle import Circle, CircleMember
 from app.models.comment import Comment
 from app.models.edit_history import EditHistory
 from app.models.issue import Issue, IssueMarker, IssuePhase, IssueStatus, MarkerType, issue_summary
@@ -610,7 +611,11 @@ def test_create_issue_rejects_r2_audio_key_from_another_track(
     monkeypatch.setitem(
         sys.modules,
         "app.services.r2",
-        SimpleNamespace(object_exists=lambda key: True),
+        SimpleNamespace(
+            object_exists=lambda key: True,
+            get_object_size=lambda key: 1024,
+            delete_object=lambda key: None,
+        ),
     )
     producer = factory.user(role="producer")
     mastering = factory.user(role="mastering_engineer")
@@ -662,6 +667,8 @@ def test_create_issue_accepts_r2_audio_key_scoped_to_own_track(
         "app.services.r2",
         SimpleNamespace(
             object_exists=lambda key: True,
+            get_object_size=lambda key: 1024,
+            delete_object=lambda key: None,
             download_to_temp=lambda key: __import__("pathlib").Path(factory._audio_file(stem="issue-r2", ext=".wav")),
             generate_download_url=lambda key: f"https://download.example.com/{key}?signed=test",
         ),
@@ -2334,3 +2341,319 @@ def test_patch_hidden_issue_markers_omits_marker_payload_from_track_ws_broadcast
     assert len(resp.json()["markers"]) == 1
     assert len(ws_messages) == 1
     assert ws_messages[0] == {"type": "track_updated", "track_id": track.id}
+
+
+# ── P1 #4: Phase-bound issue authorization across step transitions ───────────
+
+
+def test_composer_cannot_edit_producer_issue_during_producer_revision_while_co_producer_can(
+    client, db_session, factory, auth_headers
+):
+    producer = factory.user(role="producer", username="producer_p4")
+    co_producer = factory.user(username="co_producer_p4")
+    mastering = factory.user(role="mastering_engineer", username="mastering_p4")
+    submitter = factory.user(username="submitter_p4")
+
+    circle = Circle(name="P4 Circle", created_by=producer.id)
+    db_session.add(circle)
+    db_session.flush()
+    db_session.add_all([
+        CircleMember(circle_id=circle.id, user_id=producer.id, role="owner"),
+        CircleMember(circle_id=circle.id, user_id=co_producer.id, role="co_producer"),
+        CircleMember(circle_id=circle.id, user_id=submitter.id, role="member"),
+    ])
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[submitter, co_producer],
+    )
+    album.circle_id = circle.id
+    db_session.commit()
+
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="producer_revision",
+    )
+    issue = factory.issue(
+        track=track,
+        author=producer,
+        phase=IssuePhase.PRODUCER,
+        source_version_id=track.source_versions[-1].id,
+    )
+    original_description = issue.description
+    original_marker_ids = [m.id for m in issue.markers]
+
+    # Composer must NOT overwrite producer's issue content or wipe markers during producer_revision.
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        json={"description": "Tampered by composer"},
+    ).status_code == 403
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        json={"markers": []},
+    ).status_code == 403
+
+    db_session.expire_all()
+    db_issue = db_session.get(Issue, issue.id)
+    assert db_issue.description == original_description
+    assert [m.id for m in db_issue.markers] == original_marker_ids
+
+    # Composer can still mark an open producer issue as resolved.
+    resolved = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        json={"status": "resolved"},
+    )
+    assert resolved.status_code == 200
+    assert resolved.json()["status"] == IssueStatus.RESOLVED.value
+
+    # Composer cannot reopen a resolved issue (status-handler only).
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        json={"status": "open"},
+    ).status_code == 403
+
+    # Co-producer retains full edit and status-handler rights on producer issues in producer_revision.
+    co_edit = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(co_producer),
+        json={
+            "title": "Refined by co-producer",
+            "markers": [{"marker_type": "point", "time_start": 4.5}],
+            "status": "open",
+        },
+    )
+    assert co_edit.status_code == 200, co_edit.text
+    assert co_edit.json()["title"] == "Refined by co-producer"
+    assert co_edit.json()["status"] == IssueStatus.OPEN.value
+    assert [(m["marker_type"], m["time_start"]) for m in co_edit.json()["markers"]] == [("point", 4.5)]
+
+
+def test_composer_cannot_edit_mastering_issue_during_mastering_revision(
+    client, db_session, factory, auth_headers
+):
+    producer = factory.user(role="producer", username="producer_m4")
+    mastering = factory.user(role="mastering_engineer", username="mastering_m4")
+    submitter = factory.user(username="submitter_m4")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter])
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="mastering_revision",
+    )
+    issue = factory.issue(
+        track=track,
+        author=mastering,
+        phase=IssuePhase.MASTERING,
+        source_version_id=track.source_versions[-1].id,
+    )
+    original_description = issue.description
+    original_marker_ids = [m.id for m in issue.markers]
+
+    # Composer cannot edit content or wipe markers on mastering engineer's issue.
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        json={"description": "Composer rewrite"},
+    ).status_code == 403
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        json={"markers": []},
+    ).status_code == 403
+
+    db_session.expire_all()
+    db_issue = db_session.get(Issue, issue.id)
+    assert db_issue.description == original_description
+    assert [m.id for m in db_issue.markers] == original_marker_ids
+
+    # Composer can still mark open -> resolved, and mastering engineer can edit & reopen.
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        json={"status": "resolved"},
+    ).status_code == 200
+
+    me_edit = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(mastering),
+        json={"description": "Clarified mastering note", "status": "open"},
+    )
+    assert me_edit.status_code == 200, me_edit.text
+    assert me_edit.json()["description"] == "Clarified mastering note"
+    assert me_edit.json()["status"] == IssueStatus.OPEN.value
+
+
+def test_mastering_engineer_cannot_edit_final_review_issue_content_after_rollback_to_mastering(
+    client, db_session, factory, auth_headers
+):
+    producer = factory.user(role="producer", username="producer_fr4")
+    co_producer = factory.user(username="co_producer_fr4")
+    mastering = factory.user(role="mastering_engineer", username="mastering_fr4")
+    submitter = factory.user(username="submitter_fr4")
+
+    circle = Circle(name="FR Circle", created_by=producer.id)
+    db_session.add(circle)
+    db_session.flush()
+    db_session.add_all([
+        CircleMember(circle_id=circle.id, user_id=producer.id, role="owner"),
+        CircleMember(circle_id=circle.id, user_id=co_producer.id, role="co_producer"),
+        CircleMember(circle_id=circle.id, user_id=submitter.id, role="member"),
+    ])
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[submitter, co_producer],
+    )
+    album.circle_id = circle.id
+    db_session.commit()
+
+    # Track was rolled back from final_review to mastering.
+    track = factory.track(album=album, submitter=submitter, status="mastering")
+    delivery = factory.master_delivery(track=track, uploaded_by=mastering, delivery_number=1)
+    issue = factory.issue(
+        track=track,
+        author=producer,
+        phase=IssuePhase.FINAL_REVIEW,
+        master_delivery_id=delivery.id,
+    )
+    original_title = issue.title
+    original_marker_ids = [m.id for m in issue.markers]
+
+    # Mastering engineer must NOT overwrite producer's final_review issue content/markers.
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(mastering),
+        json={"title": "Overwritten by ME"},
+    ).status_code == 403
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(mastering),
+        json={"markers": []},
+    ).status_code == 403
+
+    db_session.expire_all()
+    db_issue = db_session.get(Issue, issue.id)
+    assert db_issue.title == original_title
+    assert [m.id for m in db_issue.markers] == original_marker_ids
+
+    # Mastering engineer CAN still update status on the final_review issue.
+    status_resp = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(mastering),
+        json={"status": "resolved"},
+    )
+    assert status_resp.status_code == 200
+    assert status_resp.json()["status"] == IssueStatus.RESOLVED.value
+
+    # Co-producer CAN still edit final_review issue content/markers, but not status.
+    co_edit = client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(co_producer),
+        json={"title": "Updated final review note"},
+    )
+    assert co_edit.status_code == 200
+    assert co_edit.json()["title"] == "Updated final review note"
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(co_producer),
+        json={"status": "open"},
+    ).status_code == 403
+
+
+def test_composer_cannot_edit_legacy_peer_issue_during_peer_revision(
+    client, db_session, factory, auth_headers
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter_peer_rev")
+    reviewer = factory.user(username="reviewer_peer_rev")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter, reviewer])
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="peer_revision",
+        peer_reviewer=reviewer,
+    )
+    issue = factory.issue(
+        track=track,
+        author=reviewer,
+        phase=IssuePhase.PEER,
+        source_version_id=track.source_versions[-1].id,
+    )
+
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        json={"description": "Composer tampering", "markers": []},
+    ).status_code == 403
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(submitter),
+        json={"status": "resolved"},
+    ).status_code == 200
+    assert client.patch(
+        f"/api/issues/{issue.id}",
+        headers=auth_headers(reviewer),
+        json={"description": "Reviewer update", "status": "open"},
+    ).status_code == 200
+
+
+def test_request_comment_audio_upload_rejects_non_positive_size_and_passes_content_length(
+    client, factory, auth_headers, monkeypatch
+):
+    monkeypatch.setattr("app.routers.issues.settings.R2_ENABLED", True)
+    captured: list[tuple[str, str, int | None]] = []
+
+    def fake_generate_upload_url(object_key: str, content_type: str, content_length: int | None = None) -> str:
+        captured.append((object_key, content_type, content_length))
+        return f"https://upload.example.com/{object_key}"
+
+    monkeypatch.setitem(
+        sys.modules,
+        "app.services.r2",
+        SimpleNamespace(
+            make_object_key=lambda prefix, record_id, filename: f"{prefix}/{record_id}/{filename}",
+            generate_upload_url=fake_generate_upload_url,
+        ),
+    )
+
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter_r2_cl")
+    reviewer = factory.user(username="reviewer_r2_cl")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter, reviewer])
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="peer_review",
+        peer_reviewer=reviewer,
+    )
+    issue = factory.issue(
+        track=track,
+        author=reviewer,
+        phase=IssuePhase.PEER,
+        source_version_id=track.source_versions[-1].id,
+    )
+
+    for bad_size in (0, -128):
+        resp = client.post(
+            f"/api/issues/{issue.id}/comments/request-audio-upload",
+            headers=auth_headers(reviewer),
+            json={"files": [{"filename": "clip.wav", "content_type": "audio/wav", "file_size": bad_size}]},
+        )
+        assert resp.status_code == 422
+
+    ok = client.post(
+        f"/api/issues/{issue.id}/comments/request-audio-upload",
+        headers=auth_headers(reviewer),
+        json={"files": [{"filename": "clip.wav", "content_type": "audio/wav", "file_size": 2048}]},
+    )
+    assert ok.status_code == 200, ok.text
+    assert len(captured) == 1
+    assert captured[0][1] == "audio/wav"
+    assert captured[0][2] == 2048

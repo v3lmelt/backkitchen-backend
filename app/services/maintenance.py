@@ -9,7 +9,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import exists, or_, select, text
+from sqlalchemy import exists, or_, select, text, update
 
 from app.config import settings
 from app.database import SessionLocal
@@ -24,7 +24,9 @@ from app.models.track_composer import TrackComposer, TrackExternalComposer
 from app.models.track_source_version import TrackSourceVersion
 from app.models.user import User
 from app.security import hash_password
+from app.services.track_delete import prepare_track_hard_delete
 from app.services.track_queries import log_track_event
+from app.workflow_engine import settle_quorum_reached_review_tracks
 
 _BACKFILL_BATCH_SIZE = 100
 
@@ -149,6 +151,8 @@ def _backfill_workflow_data() -> None:
                 uploaded_by_id=track.submitter_id,
             ))
 
+        db.flush()
+        settle_quorum_reached_review_tracks(db)
         db.commit()
     except Exception:
         db.rollback()
@@ -369,6 +373,7 @@ def _run_archived_track_cleanup() -> int:
                 if track is None or track.archived_at is None:
                     continue
                 local_paths, r2_keys = collect_track_files(track)
+                prepare_track_hard_delete(db, track.id)
                 db.delete(track)
                 db.commit()
                 cleanup_files(local_paths, r2_keys)
@@ -407,15 +412,25 @@ def _run_archived_album_cleanup() -> int:
                 if album is None or album.archived_at is None:
                     continue
                 local_paths, r2_keys = collect_album_files(album)
-                # ``Invitation`` and ``AdminAuditLog`` reference the album via
-                # FKs with no ON DELETE action and no ORM cascade, so SQLite
-                # (with foreign_keys=ON) would reject the hard delete.  Clear
-                # those rows explicitly before deleting the album.
+                # ``Invitation`` and ``AdminAuditLog`` reference the album (and
+                # its tracks) via FKs with no ON DELETE action and no ORM
+                # cascade, so SQLite (with foreign_keys=ON) would reject the
+                # hard delete.  Remove invitations, prepare each track for hard
+                # delete (clearing issue/notification/audit track refs), and
+                # nullify album audit refs while preserving the audit rows.
+                track_ids = list(
+                    db.scalars(select(Track.id).where(Track.album_id == album.id)).all()
+                )
+                for track_id in track_ids:
+                    prepare_track_hard_delete(db, track_id)
                 db.query(Invitation).filter(Invitation.album_id == album.id).delete(
                     synchronize_session=False
                 )
-                db.query(AdminAuditLog).filter(AdminAuditLog.album_id == album.id).delete(
-                    synchronize_session=False
+                db.execute(
+                    update(AdminAuditLog)
+                    .where(AdminAuditLog.album_id == album.id)
+                    .values(album_id=None)
+                    .execution_options(synchronize_session="fetch")
                 )
                 db.delete(album)
                 db.commit()

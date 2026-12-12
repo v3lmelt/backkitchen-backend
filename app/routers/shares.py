@@ -16,15 +16,19 @@ from datetime import datetime, timedelta, timezone
 import secrets
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from app.anon import fnv1a_anon_token
 from app.circle_permissions import album_manager_user_ids, require_album_manager
+from app.config import settings
 from app.database import get_db
 from app.models.album import Album
 from app.models.comment import Comment
+from app.models.comment_image import CommentImage
 from app.models.issue import Issue, IssuePhase, IssueStatus
+from app.models.issue_image import IssueImage
 from app.models.master_delivery import MasterDelivery
 from app.models.stage_assignment import StageAssignment
 from app.models.track import Track, TrackStatus
@@ -40,6 +44,7 @@ from app.schemas.share import (
     TrackShareLinkRead,
 )
 from app.security import get_current_user
+from app.services.attachments import ALLOWED_IMAGE_EXTENSIONS
 from app.workflow_engine import get_current_step, infer_issue_phase_for_step, parse_workflow_config
 
 router = APIRouter(tags=["shares"])
@@ -189,6 +194,40 @@ def _peer_reviewer_ids_for_track(db: Session, track: Track, album: Album) -> set
     ).all()
     ids.update(uid for uid in assigned if uid is not None)
     return ids
+
+
+_SHARE_HIDDEN_ISSUE_STATUSES = {
+    IssueStatus.PENDING_DISCUSSION.value,
+    IssueStatus.INTERNAL_RESOLVED.value,
+}
+
+
+def _is_issue_share_visible(issue: Issue | None, track_id: int) -> bool:
+    if issue is None or issue.track_id != track_id:
+        return False
+    status_value = issue.status.value if isinstance(issue.status, IssueStatus) else str(issue.status)
+    return status_value not in _SHARE_HIDDEN_ISSUE_STATUSES
+
+
+def _share_image_response(file_path: str) -> FileResponse:
+    upload_root = settings.get_upload_path().resolve()
+    try:
+        path = (upload_root / file_path).resolve()
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+    if (
+        not path.is_relative_to(upload_root)
+        or path.suffix.lower() not in ALLOWED_IMAGE_EXTENSIONS
+        or not path.is_file()
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+    return FileResponse(
+        path,
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 def _format_shared_author(
@@ -398,7 +437,10 @@ def get_shared_track(
                     is_status_note=comment.is_status_note,
                     old_status=comment.old_status,
                     new_status=comment.new_status,
-                    images=[img.image_url for img in comment.images],
+                    images=[
+                        f"/api/share/{token}/comment-images/{img.id}"
+                        for img in sorted(comment.images, key=lambda item: item.id)
+                    ],
                     created_at=comment.created_at,
                 )
             )
@@ -420,7 +462,10 @@ def get_shared_track(
                 if issue.master_delivery_id
                 else None,
                 markers=[IssueMarkerRead.model_validate(m) for m in issue.markers],
-                images=[img.image_url for img in issue.images],
+                images=[
+                    f"/api/share/{token}/issue-images/{img.id}"
+                    for img in sorted(issue.images, key=lambda item: item.id)
+                ],
                 comments=shared_comments,
                 created_at=issue.created_at,
             )
@@ -493,3 +538,38 @@ def get_shared_master_audio(
         f"track_{track.id}_master_v{delivery.delivery_number}",
         resolve=resolve,
     )
+
+
+@router.get("/api/share/{token}/issue-images/{image_id}")
+def get_shared_issue_image(
+    token: str,
+    image_id: int,
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    _, track, _ = _resolve_active_share_link(token, db)
+    image = db.get(IssueImage, image_id)
+    if image is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+    issue = db.get(Issue, image.issue_id)
+    if not _is_issue_share_visible(issue, track.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+    return _share_image_response(image.file_path)
+
+
+@router.get("/api/share/{token}/comment-images/{image_id}")
+def get_shared_comment_image(
+    token: str,
+    image_id: int,
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    _, track, _ = _resolve_active_share_link(token, db)
+    image = db.get(CommentImage, image_id)
+    if image is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+    comment = db.get(Comment, image.comment_id)
+    if comment is None or comment.visibility != "public":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+    issue = db.get(Issue, comment.issue_id)
+    if not _is_issue_share_visible(issue, track.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Image not found.")
+    return _share_image_response(image.file_path)

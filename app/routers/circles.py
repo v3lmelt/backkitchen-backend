@@ -5,6 +5,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.admin_permissions import has_admin_role
@@ -384,21 +385,18 @@ def join_circle(
         db.commit()
         raise HTTPException(status_code=400, detail="Invite code has expired")
 
-    already = db.execute(
-        select(CircleMember).where(
-            CircleMember.circle_id == invite.circle_id,
-            CircleMember.user_id == current_user.id,
+    circle_member_res = db.execute(
+        sqlite_insert(CircleMember)
+        .values(
+            circle_id=invite.circle_id,
+            user_id=current_user.id,
+            role=invite.role,
         )
-    ).scalar_one_or_none()
-    if already:
-        raise HTTPException(status_code=400, detail="Already a member of this circle")
-
-    member = CircleMember(
-        circle_id=invite.circle_id,
-        user_id=current_user.id,
-        role=invite.role,
+        .on_conflict_do_nothing(index_elements=["circle_id", "user_id"])
     )
-    db.add(member)
+    if circle_member_res.rowcount == 0:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Already a member of this circle")
 
     auto_add_albums = db.scalars(
         select(Album).where(
@@ -408,17 +406,11 @@ def join_circle(
         )
     ).all()
     if auto_add_albums:
-        existing_album_ids = set(
-            db.scalars(
-                select(AlbumMember.album_id).where(
-                    AlbumMember.user_id == current_user.id,
-                    AlbumMember.album_id.in_([a.id for a in auto_add_albums]),
-                )
-            ).all()
+        db.execute(
+            sqlite_insert(AlbumMember)
+            .values([{"album_id": album.id, "user_id": current_user.id} for album in auto_add_albums])
+            .on_conflict_do_nothing(index_elements=["album_id", "user_id"])
         )
-        for album in auto_add_albums:
-            if album.id not in existing_album_ids:
-                db.add(AlbumMember(album_id=album.id, user_id=current_user.id))
 
     db.commit()
 
@@ -430,7 +422,7 @@ def join_circle(
             has_admin_role(current_user, "operator")
             or current_user.role == "producer"
             or circle.created_by == current_user.id
-            or member.role in {CIRCLE_ROLE_OWNER, CIRCLE_ROLE_CO_PRODUCER}
+            or invite.role in {CIRCLE_ROLE_OWNER, CIRCLE_ROLE_CO_PRODUCER}
         ),
     )
 

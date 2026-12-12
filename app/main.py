@@ -256,6 +256,23 @@ def app_config():
     return {"r2_enabled": settings.R2_ENABLED}
 
 
+async def _serve_websocket_heartbeat(websocket: WebSocket) -> None:
+    """Drain client frames and reply to ping privately without relaying client data."""
+    while True:
+        event = await websocket.receive()
+        if event.get("type") == "websocket.disconnect":
+            return
+        raw = event.get("text")
+        if not isinstance(raw, str):
+            continue
+        try:
+            message = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(message, dict) and message.get("type") == "ping":
+            await websocket.send_text(json.dumps({"type": "pong"}))
+
+
 @app.websocket("/ws/tracks/{track_id}")
 async def websocket_track(websocket: WebSocket, track_id: int, token: str | None = None) -> None:
     user_id = await _authorize_track_websocket(websocket, track_id, token)
@@ -268,15 +285,10 @@ async def websocket_track(websocket: WebSocket, track_id: int, token: str | None
         return
     ws_logger.info("track_ws_connected track_id=%s user_id=%s", track_id, user_id)
     try:
-        while True:
-            data = await websocket.receive_text()
-            try:
-                message = json.loads(data)
-            except json.JSONDecodeError:
-                message = {"type": "message", "content": data}
-            message["track_id"] = track_id
-            await track_manager.broadcast(track_id, message)
+        await _serve_websocket_heartbeat(websocket)
     except WebSocketDisconnect:
+        pass
+    finally:
         track_manager.disconnect(track_id, websocket)
         ws_logger.info("track_ws_disconnected track_id=%s user_id=%s", track_id, user_id)
 
@@ -293,8 +305,9 @@ async def websocket_notifications(websocket: WebSocket, token: str | None = None
         return
     ws_logger.info("notification_ws_connected user_id=%s", user_id)
     try:
-        while True:
-            await websocket.receive_text()
+        await _serve_websocket_heartbeat(websocket)
     except WebSocketDisconnect:
+        pass
+    finally:
         notification_manager.disconnect(user_id, websocket)
         ws_logger.info("notification_ws_disconnected user_id=%s", user_id)

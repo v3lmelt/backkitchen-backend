@@ -56,6 +56,11 @@ from app.schemas.album import (
     BlockerPersonGroup,
     BlockerRemindRequest,
     BlockerRemindResponse,
+    AlbumInviteCodeCreate,
+    AlbumInviteCodeRead,
+    AlbumInviteCodePreviewRead,
+    JoinAlbumRequest,
+    JoinAlbumResponse,
 )
 
 from app.schemas.circle import (
@@ -216,6 +221,11 @@ __all__ = [
     "BlockerPersonGroup",
     "BlockerRemindRequest",
     "BlockerRemindResponse",
+    "AlbumInviteCodeCreate",
+    "AlbumInviteCodeRead",
+    "AlbumInviteCodePreviewRead",
+    "JoinAlbumRequest",
+    "JoinAlbumResponse",
     "CircleMemberRead",
     "CircleBase",
     "CircleCreate",

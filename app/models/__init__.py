@@ -1,4 +1,4 @@
-from app.models.album import Album
+from app.models.album import Album, AlbumInviteCode
 from app.models.admin_audit_log import AdminAuditLog
 from app.models.email_verification import EmailVerificationToken
 from app.models.album_member import AlbumMember
@@ -31,6 +31,7 @@ from app.models.workflow_template import WorkflowTemplate
 
 __all__ = [
     "Album",
+    "AlbumInviteCode",
     "AdminAuditLog",
     "EmailVerificationToken",
     "AlbumMember",

@@ -25,14 +25,13 @@ def circle_workflow_user_ids(db: Session, circle_id: int) -> set[int]:
 
 
 def album_reviewer_scope_user_ids(db: Session, album: Album) -> set[int]:
-    if album.circle_id is not None:
-        return circle_workflow_user_ids(db, album.circle_id)
-
-    user_ids = get_album_member_ids(db, album.id)
+    user_ids = set(get_album_member_ids(db, album.id)) if album.id is not None else set()
     if album.producer_id is not None:
         user_ids.add(album.producer_id)
     if album.mastering_engineer_id is not None:
         user_ids.add(album.mastering_engineer_id)
+    if album.circle_id is not None:
+        user_ids |= circle_workflow_user_ids(db, album.circle_id)
     return user_ids
 
 
@@ -53,11 +52,17 @@ def validate_circle_workflow_user_scope(
     config: Any,
     db: Session,
     circle_id: int | None,
+    *,
+    album: Album | None = None,
 ) -> None:
-    if circle_id is None:
-        return
-
-    valid_user_ids = circle_workflow_user_ids(db, circle_id)
+    if album is not None:
+        if album.circle_id is None and circle_id is None:
+            return
+        valid_user_ids = album_reviewer_scope_user_ids(db, album)
+    else:
+        if circle_id is None:
+            return
+        valid_user_ids = circle_workflow_user_ids(db, circle_id)
     referenced_user_ids: set[int] = set()
     for step in _workflow_steps(config):
         reviewer_pool = step.get("reviewer_pool")

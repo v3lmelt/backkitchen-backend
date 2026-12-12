@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import BackgroundTasks, HTTPException, status
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models.album import Album
@@ -57,6 +57,13 @@ logger = logging.getLogger(__name__)
 REVIEW_FORWARD_DECISIONS = {"pass", "approve"}
 REVIEW_REVISION_POLICY_FIRST_REQUEST = "first_revision_request"
 DIRECT_REVISION_REQUEST_DECISION = "request_revision_now"
+VALID_MASTERING_REVISION_TYPES = ("source_audio", "stem_files")
+DEFAULT_MASTERING_REVISION_TYPE = "source_audio"
+REOPENABLE_CANCEL_REASONS = {
+    None,
+    ASSIGNMENT_CANCEL_REASON_QUORUM_MET,
+    ASSIGNMENT_CANCEL_REASON_REVISION_REQUESTED,
+}
 
 
 def dedupe_user_ids(user_ids: list[int]) -> list[int]:
@@ -75,14 +82,42 @@ def _eligible_reviewer_pool(
     album: Album,
     track: Track,
     user_ids: list[int],
+    *,
+    exclude_user_ids: set[int] | None = None,
 ) -> list[int]:
     scoped_user_ids = album_reviewer_scope_user_ids(db, album)
     composer_ids = track_composer_ids(track, db)
+    excluded = exclude_user_ids or set()
     return [
         user_id
         for user_id in dedupe_user_ids(user_ids)
-        if user_id in scoped_user_ids and user_id not in composer_ids
+        if user_id in scoped_user_ids and user_id not in composer_ids and user_id not in excluded
     ]
+
+
+def _eligible_active_reviewer_user_ids(
+    db: Session,
+    album: Album,
+    track: Track,
+    candidate_user_ids: set[int],
+) -> set[int]:
+    """Return subset of ``candidate_user_ids`` still in scope and active."""
+    if not candidate_user_ids:
+        return set()
+    scoped_ids = (
+        album_reviewer_scope_user_ids(db, album) - track_composer_ids(track, db)
+    ) & candidate_user_ids
+    if not scoped_ids:
+        return set()
+    return set(
+        db.scalars(
+            select(User.id).where(
+                User.id.in_(scoped_ids),
+                User.deleted_at.is_(None),
+                User.suspended_at.is_(None),
+            )
+        ).all()
+    )
 
 
 def required_reviews_for_assignments(
@@ -535,10 +570,66 @@ def review_state_version(track: Track, album: Album, assignments: list[StageAssi
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
 
+def _is_mastering_revision_target(steps: list["StepDef"], target: str) -> bool:
+    if target in SPECIAL_TARGETS:
+        return False
+    target_step = get_step_by_id(steps, target)
+    if target_step is None or target_step.type != "revision" or not target_step.return_to:
+        return False
+    return_step = get_step_by_id(steps, target_step.return_to)
+    return bool(return_step and target_is_mastering_related(return_step))
+
+
+def _aggregate_review_decisions(
+    config: dict,
+    track: Track,
+    step: "StepDef",
+    completed_decisions: list[str],
+    *,
+    steps: list["StepDef"] | None = None,
+) -> tuple[str, str] | None:
+    """Deterministically resolve the winning (decision, target) from review votes.
+
+    Precedence (order-independent across all completed decisions):
+    1. Terminal rejection (``__rejected`` ahead of ``__rejected_resubmittable``).
+    2. Rollback or revision transition (preferring the step's ``revision_decision``).
+    3. Neutral transition.
+    4. Forward approval.
+    """
+    valid_decisions = [d for d in completed_decisions if d in step.transitions]
+    if not valid_decisions:
+        return None
+
+    all_steps = steps if steps is not None else get_steps(config)
+    revision_target = _review_revision_target(step, all_steps)
+    revision_decision = _review_revision_decision(step, revision_target)
+    transition_order = {name: idx for idx, name in enumerate(step.transitions.keys())}
+
+    def _rank(decision_name: str) -> tuple[int, int, int]:
+        target = step.transitions[decision_name]
+        kind, requires_confirmation = classify_transition(config, track, target)
+        order_idx = transition_order.get(decision_name, len(transition_order))
+        if kind == "reject" and requires_confirmation:
+            return (0, 0 if target == "__rejected" else 1, order_idx)
+        if revision_decision is not None and decision_name == revision_decision:
+            return (1, 0, order_idx)
+        if kind == "revision":
+            return (1, 1, order_idx)
+        if kind == "reject":
+            return (1, 2, order_idx)
+        if kind == "neutral":
+            return (2, 0, order_idx)
+        return (3, 0, order_idx)
+
+    winner = min(set(valid_decisions), key=_rank)
+    return winner, step.transitions[winner]
+
+
 def prepare_flexible_review_entry(db: Session, album: Album, track: Track, step: StepDef,
-                                  background_tasks: BackgroundTasks | None, actor: User | None) -> None:
+                                  background_tasks: BackgroundTasks | None, actor: User | None,
+                                  *, exclude_user_ids: set[int] | None = None) -> None:
     roster = flexible_review_rosters(track)[step.id]
-    eligible = _eligible_reviewer_pool(db, album, track, roster)
+    eligible = _eligible_reviewer_pool(db, album, track, roster, exclude_user_ids=exclude_user_ids)
     cancel_active_review_assignments(db, track.id, step.id, reason="flexible_new_round")
     db.flush()
     assignments = [StageAssignment(track_id=track.id, stage_id=step.id, user_id=uid,
@@ -671,6 +762,8 @@ def assign_reviewers(
     step: StepDef,
     background_tasks: BackgroundTasks | None = None,
     actor: User | None = None,
+    *,
+    exclude_user_ids: set[int] | None = None,
 ) -> list[int]:
     """Assign reviewers for a review step.
 
@@ -684,7 +777,9 @@ def assign_reviewers(
 
     count = max(1, step.required_reviewer_count or 1)
     if step.assignment_mode == "fixed":
-        selected = _eligible_reviewer_pool(db, album, track, step.reviewer_pool or [])
+        selected = _eligible_reviewer_pool(
+            db, album, track, step.reviewer_pool or [], exclude_user_ids=exclude_user_ids
+        )
 
         if not selected:
             logger.warning(
@@ -709,7 +804,9 @@ def assign_reviewers(
         return selected
 
     if step.assignment_mode == "auto":
-        candidates = _eligible_reviewer_pool(db, album, track, step.reviewer_pool or [])
+        candidates = _eligible_reviewer_pool(
+            db, album, track, step.reviewer_pool or [], exclude_user_ids=exclude_user_ids
+        )
 
         if len(candidates) < count:
             # Fallback to manual — notify producer
@@ -758,6 +855,8 @@ def assign_peer_reviewer_for_step(
     db: Session, album: Album, track: Track, step: StepDef,
     background_tasks: BackgroundTasks | None = None,
     actor: User | None = None,
+    *,
+    exclude_user_ids: set[int] | None = None,
 ) -> None:
     """Handle reviewer assignment when entering a review step.
 
@@ -769,7 +868,9 @@ def assign_peer_reviewer_for_step(
         return
 
     if step.id in flexible_review_rosters(track):
-        prepare_flexible_review_entry(db, album, track, step, background_tasks, actor)
+        prepare_flexible_review_entry(
+            db, album, track, step, background_tasks, actor, exclude_user_ids=exclude_user_ids
+        )
         return
 
     cancel_active_review_assignments(
@@ -781,7 +882,9 @@ def assign_peer_reviewer_for_step(
 
     # Step-level assignee_user_id override takes precedence over all other modes.
     if step.assignee_user_id:
-        selected = _eligible_reviewer_pool(db, album, track, [step.assignee_user_id])
+        selected = _eligible_reviewer_pool(
+            db, album, track, [step.assignee_user_id], exclude_user_ids=exclude_user_ids
+        )
         if not selected:
             logger.warning(
                 "Review assignee override for track %d step '%s' is not eligible. "
@@ -812,7 +915,9 @@ def assign_peer_reviewer_for_step(
         _notify_manual_assignment_needed(db, album, track, step, background_tasks, actor)
         return
 
-    assigned = assign_reviewers(db, album, track, step, background_tasks, actor)
+    assigned = assign_reviewers(
+        db, album, track, step, background_tasks, actor, exclude_user_ids=exclude_user_ids
+    )
     assignments = [
         StageAssignment(track_id=track.id, stage_id=step.id, user_id=uid, status=StageAssignmentStatus.PENDING.value)
         for uid in assigned
@@ -855,17 +960,19 @@ def prepare_review_assignments_for_stage_entry(
         assign_peer_reviewer_for_step(db, album, track, step, background_tasks, actor)
         return
 
+    eligible_user_ids = _eligible_active_reviewer_user_ids(
+        db, album, track, {assignment.user_id for assignment in existing_assignments}
+    )
     reopenable_assignments = [
         assignment
         for assignment in existing_assignments
-        if assignment.status in ASSIGNMENT_ACTIVE_STATUSES
-        or (
-            assignment.status == StageAssignmentStatus.CANCELLED
-            and assignment.cancellation_reason in {
-                None,
-                ASSIGNMENT_CANCEL_REASON_QUORUM_MET,
-                ASSIGNMENT_CANCEL_REASON_REVISION_REQUESTED,
-            }
+        if assignment.user_id in eligible_user_ids
+        and (
+            assignment.status in ASSIGNMENT_ACTIVE_STATUSES
+            or (
+                assignment.status == StageAssignmentStatus.CANCELLED
+                and assignment.cancellation_reason in REOPENABLE_CANCEL_REASONS
+            )
         )
     ]
     canonical_assignments = _dedupe_assignments_by_user(reopenable_assignments)
@@ -990,9 +1097,18 @@ def get_allowed_transitions(
     elif not user_matches_role(user, album, track, step, db):
         return []
 
+    is_final_review = step.ui_variant == "final_review" or step.id == "final_review"
+    is_final_review_manager = (
+        is_album_manager(album, user, db) if db is not None else user.id == album.producer_id
+    )
+
     options: list[TransitionOption] = []
     if configured_transitions_allowed:
         for decision, target in step.transitions.items():
+            # Final-review direct rollbacks (e.g. reject_to_mastering) are producer-only;
+            # non-producer composers use the dedicated ``request_return`` notification flow.
+            if is_final_review and not is_final_review_manager:
+                continue
             if step.flexible_review:
                 supported = flexible_review_decisions(config, step)
                 if supported is None or decision not in supported:
@@ -1084,16 +1200,19 @@ def get_allowed_action_names(
                 if unconfirmed:
                     actions.append("confirm_delivery")
 
-    # Final review: add approve_final for producer/submitter who haven't approved yet
+    # Final review: add approve_final for producer/submitter who haven't approved yet,
+    # and request_return for non-producer composers so they can ask the producer to return the master.
     if step and (step.ui_variant == "final_review" or step.id == "final_review") and db is not None:
         delivery = latest_current_cycle_master_delivery(track)
+        is_producer = is_album_manager(album, user, db)
+        is_submitter = is_track_composer_actor(track, album, user.id, db)
         if delivery:
-            is_producer = is_album_manager(album, user, db)
-            is_submitter = is_track_composer_actor(track, album, user.id, db)
             if (is_producer and not delivery.producer_approved_at) or (
                 is_submitter and not delivery.submitter_approved_at
             ):
                 actions.append("approve_final")
+        if is_submitter and not is_producer:
+            actions.append("request_return")
 
     # For rejected + resubmittable tracks
     if (
@@ -1360,6 +1479,10 @@ def execute_transition(
     # of `completed_reviews`.  If migrating to PostgreSQL, add SELECT … FOR UPDATE
     # on the StageAssignment rows to prevent the same race under MVCC.
     if step.type == "review" and pending_assignment is not None and not is_direct_revision_request:
+        original_decision = decision
+        if _is_mastering_revision_target(steps, target) and revision_type in VALID_MASTERING_REVISION_TYPES:
+            track.requested_revision_type = revision_type
+
         pending_assignment.status = StageAssignmentStatus.COMPLETED
         pending_assignment.decision = decision
         pending_assignment.completed_at = datetime.now(timezone.utc)
@@ -1368,7 +1491,7 @@ def execute_transition(
         finished_reviews = completed_reviews + 1
         quorum_now_met = finished_reviews >= required_reviews
 
-        if is_revision_suggestion:
+        if is_revision_suggestion and not quorum_now_met:
             log_track_event(
                 db, track, user,
                 "workflow_review_progress",
@@ -1380,7 +1503,7 @@ def execute_transition(
                     "decision": decision,
                     "completed_reviews": finished_reviews,
                     "required_reviews": required_reviews,
-                    "quorum_reached": quorum_now_met,
+                    "quorum_reached": False,
                 },
             )
             return
@@ -1402,7 +1525,12 @@ def execute_transition(
             )
             return
 
-        if required_reviews > 1:
+        completed_decisions = [
+            a.decision
+            for a in review_assignments
+            if a.status == StageAssignmentStatus.COMPLETED and a.decision is not None
+        ]
+        if required_reviews > 1 or len(completed_decisions) > 1:
             log_track_event(
                 db, track, user,
                 "workflow_review_progress",
@@ -1417,26 +1545,18 @@ def execute_transition(
                     "quorum_reached": True,
                 },
             )
-            completed_decisions = [
-                a.decision
-                for a in review_assignments
-                if a.status == StageAssignmentStatus.COMPLETED and a.decision is not None
-            ]
-            if (
-                revision_decision is not None
-                and revision_target is not None
-                and any(d == revision_decision for d in completed_decisions)
-            ):
-                decision = revision_decision
-                target = revision_target
-            elif decision == revision_decision:
-                forward_candidates = [
-                    (d, t)
-                    for d, t in step.transitions.items()
-                    if d != revision_decision
-                ]
-                if forward_candidates:
-                    decision, target = forward_candidates[0]
+        if len(completed_decisions) > 1:
+            aggregated = _aggregate_review_decisions(
+                config, track, step, completed_decisions, steps=steps
+            )
+            if aggregated is not None:
+                decision, target = aggregated
+
+        if _is_mastering_revision_target(steps, target) and revision_type not in VALID_MASTERING_REVISION_TYPES:
+            if track.requested_revision_type in VALID_MASTERING_REVISION_TYPES:
+                revision_type = track.requested_revision_type
+            elif len(completed_decisions) > 1 or decision != original_decision:
+                revision_type = DEFAULT_MASTERING_REVISION_TYPE
 
     if is_direct_revision_request and pending_assignment is not None:
         pending_assignment.status = StageAssignmentStatus.COMPLETED
@@ -1444,12 +1564,24 @@ def execute_transition(
         pending_assignment.completed_at = datetime.now(timezone.utc)
         db.flush()
 
+    if (
+        is_direct_revision_request
+        and _is_mastering_revision_target(steps, target)
+        and revision_type not in VALID_MASTERING_REVISION_TYPES
+    ):
+        revision_type = (
+            track.requested_revision_type
+            if track.requested_revision_type in VALID_MASTERING_REVISION_TYPES
+            else DEFAULT_MASTERING_REVISION_TYPE
+        )
+
     _finish_transition(db, album, track, user, config, step, decision, target, background_tasks, revision_type)
 
 
-def _finish_transition(db: Session, album: Album, track: Track, user: User, config: dict,
-                       step: StepDef, decision: str, target: str, background_tasks: BackgroundTasks,
-                       revision_type: str | None = None) -> None:
+def _finish_transition(db: Session, album: Album, track: Track, user: User | None, config: dict,
+                       step: StepDef, decision: str, target: str, background_tasks: BackgroundTasks | None = None,
+                       revision_type: str | None = None,
+                       *, exclude_user_ids: set[int] | None = None) -> None:
     steps = get_steps(config)
     previous_status = track.status
     is_direct_revision_request = decision == DIRECT_REVISION_REQUEST_DECISION
@@ -1509,19 +1641,19 @@ def _finish_transition(db: Session, album: Album, track: Track, user: User, conf
             )
         else:
             # Forward: auto-assign reviewers if entering a review step
-            assign_peer_reviewer_for_step(db, album, track, target_step, background_tasks, user)
+            assign_peer_reviewer_for_step(
+                db, album, track, target_step, background_tasks, user,
+                exclude_user_ids=exclude_user_ids,
+            )
 
         # Handle requested_revision_type for mastering revisions
         if target_step.type == "revision":
             # Check if this is a mastering revision
-            is_mastering_revision = False
-            if target_step.return_to:
-                return_step = get_step_by_id(steps, target_step.return_to)
-                is_mastering_revision = return_step and target_is_mastering_related(return_step)
+            is_mastering_revision = _is_mastering_revision_target(steps, target)
 
             if is_mastering_revision:
                 # Mastering revisions REQUIRE a revision type
-                if revision_type not in ("source_audio", "stem_files"):
+                if revision_type not in VALID_MASTERING_REVISION_TYPES:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail="Mastering revision requests must specify revision_type ('source_audio' or 'stem_files').",
@@ -1543,6 +1675,127 @@ def _finish_transition(db: Session, album: Album, track: Track, user: User, conf
     )
 
     _notify_transition(db, album, track, step, target, steps, background_tasks, actor=user)
+
+
+def try_settle_review_step(
+    db: Session,
+    album: Album,
+    track: Track,
+    actor: User | None = None,
+    background_tasks: BackgroundTasks | None = None,
+    *,
+    config: dict | None = None,
+    exclude_user_ids: set[int] | None = None,
+) -> bool:
+    """Settle a review step automatically when active completed reviews meet quorum.
+
+    Does not commit; flushes state changes so callers retain transaction control.
+    """
+    if track.archived_at is not None or album.archived_at is not None:
+        return False
+
+    wf_config = config if config is not None else parse_workflow_config(album)
+    step = get_current_step(wf_config, track)
+    if step is None or step.type != "review":
+        return False
+
+    review_assignments = review_active_assignments(db, track.id, step.id)
+    if not review_assignments:
+        return False
+
+    completed_assignments = [
+        a for a in review_assignments if a.status == StageAssignmentStatus.COMPLETED
+    ]
+    if not completed_assignments:
+        return False
+
+    required_reviews = required_reviews_for_assignments(step, review_assignments)
+    if len(completed_assignments) < required_reviews:
+        return False
+
+    steps = get_steps(wf_config)
+    completed_decisions = [
+        a.decision for a in completed_assignments if a.decision is not None
+    ]
+    aggregated = _aggregate_review_decisions(
+        wf_config, track, step, completed_decisions, steps=steps
+    )
+    if aggregated is None:
+        return False
+
+    decision, target = aggregated
+    revision_type: str | None = None
+    if _is_mastering_revision_target(steps, target):
+        revision_type = (
+            track.requested_revision_type
+            if track.requested_revision_type in VALID_MASTERING_REVISION_TYPES
+            else DEFAULT_MASTERING_REVISION_TYPE
+        )
+
+    track.review_revision += 1
+    _finish_transition(
+        db,
+        album,
+        track,
+        actor,
+        wf_config,
+        step,
+        decision,
+        target,
+        background_tasks,
+        revision_type=revision_type,
+        exclude_user_ids=exclude_user_ids,
+    )
+    db.flush()
+    return True
+
+
+def settle_quorum_reached_review_tracks(db: Session) -> int:
+    """Settle active non-archived review tracks that already reached quorum.
+
+    Intended for startup backfill of in-flight tracks stuck at quorum.
+    Does not commit; callers control the transaction boundary.
+    """
+    candidate_track_ids = list(
+        db.scalars(
+            select(Track.id)
+            .join(Album, Track.album_id == Album.id)
+            .join(
+                StageAssignment,
+                (StageAssignment.track_id == Track.id)
+                & (StageAssignment.stage_id == Track.status),
+            )
+            .where(
+                Track.archived_at.is_(None),
+                Album.archived_at.is_(None),
+                Track.status.notin_(["completed", "rejected"]),
+                StageAssignment.status == StageAssignmentStatus.COMPLETED.value,
+            )
+            .distinct()
+        ).all()
+    )
+    if not candidate_track_ids:
+        return 0
+
+    settled = 0
+    albums_by_id: dict[int, Album] = {}
+    tracks = list(
+        db.scalars(
+            select(Track)
+            .where(Track.id.in_(candidate_track_ids))
+            .order_by(Track.id.asc())
+        ).all()
+    )
+    for track in tracks:
+        album = albums_by_id.get(track.album_id)
+        if album is None:
+            album = db.get(Album, track.album_id)
+            if album is None:
+                continue
+            albums_by_id[track.album_id] = album
+        if try_settle_review_step(db, album, track, actor=None, background_tasks=None):
+            settled += 1
+    return settled
 
 
 def finalize_flexible_review(db: Session, album: Album, track: Track, user: User,
@@ -1711,6 +1964,7 @@ def migrate_tracks_on_workflow_change(
     ).all()
 
     migrations: list[dict[str, Any]] = []
+    migrated_track_ids: set[int] = set()
 
     for track in tracks:
         if track.status in new_step_ids:
@@ -1730,6 +1984,7 @@ def migrate_tracks_on_workflow_change(
 
         previous_status = track.status
         track.status = target.id
+        migrated_track_ids.add(track.id)
 
         log_track_event(
             db, track, None,
@@ -1751,14 +2006,24 @@ def migrate_tracks_on_workflow_change(
         })
 
     # Re-attempt assignment for any track currently in a review step whose
-    # effective assignee is inconsistent with the new config.  This covers:
-    #   - auto mode: pool was empty before; producer just added reviewers
-    #   - assignee_user_id override: producer switched to a specific reviewer
-    #   - manual/legacy: peer_reviewer_id not yet set
+    # effective assignee is inconsistent with the new config.  First settle any
+    # review tracks that already satisfy quorum under the updated config (for
+    # example, when required_reviewer_count was lowered) so completed reviews
+    # are never wiped by reassignment.
     new_steps_by_id = {s.id: s for s in new_steps}
     for track in tracks:
         current_step = new_steps_by_id.get(track.status)
         if current_step is None or current_step.type != "review":
+            continue
+
+        if track.id not in migrated_track_ids and try_settle_review_step(
+            db,
+            album,
+            track,
+            actor=None,
+            background_tasks=background_tasks,
+            config=new_config,
+        ):
             continue
 
         if current_step.assignment_mode in {"auto", "fixed"}:
@@ -1822,7 +2087,19 @@ def _collect_reopen_resets(
             select(func.count()).select_from(StageAssignment).where(
                 StageAssignment.track_id == track.id,
                 StageAssignment.stage_id.in_(later_stage_ids),
-                StageAssignment.status.in_((StageAssignmentStatus.COMPLETED.value, StageAssignmentStatus.CANCELLED.value)),
+                or_(
+                    StageAssignment.status == StageAssignmentStatus.COMPLETED.value,
+                    (StageAssignment.status == StageAssignmentStatus.CANCELLED.value)
+                    & or_(
+                        StageAssignment.cancellation_reason.is_(None),
+                        StageAssignment.cancellation_reason.in_(
+                            (
+                                ASSIGNMENT_CANCEL_REASON_QUORUM_MET,
+                                ASSIGNMENT_CANCEL_REASON_REVISION_REQUESTED,
+                            )
+                        ),
+                    ),
+                ),
             )
         ) or 0
         if assignment_count:
@@ -1859,6 +2136,99 @@ def compute_reopen_resets(
         return []
     new_cycle = should_new_cycle(steps, target_step)
     return _collect_reopen_resets(steps, target_step, track, db, new_cycle=new_cycle)
+
+
+def _reopen_downstream_row_key(assignment: StageAssignment) -> tuple[int, datetime, int]:
+    """Sort key preferring active pending > newest completed > newest reopenable cancelled."""
+    if assignment.status == StageAssignmentStatus.PENDING:
+        rank = 2
+    elif assignment.status == StageAssignmentStatus.COMPLETED:
+        rank = 1
+    else:
+        rank = 0
+    return (rank, assignment.assigned_at, assignment.id)
+
+
+def _reset_downstream_stage_assignments(
+    db: Session,
+    album: Album,
+    track: Track,
+    later_stage_ids: list[str],
+) -> None:
+    """Safely restore reopenable downstream stage assignments to pending.
+
+    Leaves non-reopenable cancelled rows (``reassigned``, ``flexible_removed``,
+    ``circle_membership_revoked``, ``superseded``, ``flexible_new_round``, etc.)
+    untouched, keeps at most one active row per ``(stage_id, user_id)`` (flushing
+    cancellations before restoring chosen rows so the partial unique index
+    ``uq_stage_assignments_active_track_stage_user`` is never violated), and
+    cancels active rows for users no longer in the album's active reviewer scope.
+    """
+    if not later_stage_ids:
+        return
+
+    rows = list(
+        db.scalars(
+            select(StageAssignment)
+            .where(
+                StageAssignment.track_id == track.id,
+                StageAssignment.stage_id.in_(later_stage_ids),
+            )
+            .execution_options(populate_existing=True)
+        ).all()
+    )
+    if not rows:
+        return
+
+    eligible_user_ids = _eligible_active_reviewer_user_ids(
+        db, album, track, {row.user_id for row in rows}
+    )
+
+    by_stage_user: dict[tuple[str, int], list[StageAssignment]] = {}
+    for row in rows:
+        by_stage_user.setdefault((row.stage_id, row.user_id), []).append(row)
+
+    rows_to_restore: list[StageAssignment] = []
+    for (_stage_id, user_id), group in by_stage_user.items():
+        if user_id not in eligible_user_ids:
+            for row in group:
+                if row.status in ASSIGNMENT_ACTIVE_STATUSES:
+                    row.status = StageAssignmentStatus.CANCELLED.value
+                    row.cancellation_reason = ASSIGNMENT_CANCEL_REASON_SUPERSEDED
+            continue
+
+        reopenable = [
+            row
+            for row in group
+            if row.status in ASSIGNMENT_ACTIVE_STATUSES
+            or (
+                row.status == StageAssignmentStatus.CANCELLED
+                and row.cancellation_reason in REOPENABLE_CANCEL_REASONS
+            )
+        ]
+        if not reopenable:
+            continue
+
+        chosen = max(reopenable, key=_reopen_downstream_row_key)
+        for row in group:
+            if row.id != chosen.id and row.status in ASSIGNMENT_ACTIVE_STATUSES:
+                row.status = StageAssignmentStatus.CANCELLED.value
+                row.cancellation_reason = ASSIGNMENT_CANCEL_REASON_SUPERSEDED
+
+        if chosen.status != StageAssignmentStatus.PENDING:
+            rows_to_restore.append(chosen)
+
+    # Flush cancellations before restoring chosen rows to pending so the
+    # partial unique index on (track_id, stage_id, user_id) cannot collide.
+    db.flush()
+
+    for chosen in rows_to_restore:
+        chosen.status = StageAssignmentStatus.PENDING.value
+        chosen.completed_at = None
+        chosen.decision = None
+        chosen.cancellation_reason = None
+
+    db.flush()
 
 
 def execute_reopen(
@@ -1905,21 +2275,7 @@ def execute_reopen(
     later_stage_ids = [s.id for s in steps if s.order > target_order]
 
     # 1) Reset stage assignments for all stages after the target
-    if later_stage_ids:
-        db.execute(
-            update(StageAssignment)
-            .where(
-                StageAssignment.track_id == track.id,
-                StageAssignment.stage_id.in_(later_stage_ids),
-                StageAssignment.status.in_((StageAssignmentStatus.COMPLETED.value, StageAssignmentStatus.CANCELLED.value)),
-            )
-            .values(
-                status=StageAssignmentStatus.PENDING.value,
-                completed_at=None,
-                decision=None,
-                cancellation_reason=None,
-            )
-        )
+    _reset_downstream_stage_assignments(db, album, track, later_stage_ids)
 
     if new_cycle:
         # 2) Clear master delivery approval timestamps (old cycle)
@@ -2015,7 +2371,7 @@ def _notify_transition(
     from_step: StepDef,
     target: str,
     steps: list[StepDef],
-    background_tasks: BackgroundTasks,
+    background_tasks: BackgroundTasks | None,
     actor: "User | None" = None,
 ) -> None:
     """Send a notification when a track transitions between steps."""

@@ -79,3 +79,79 @@ def test_user_connection_manager_broadcast_many_dedupes_user_ids():
     expected = json.dumps(payload)
     assert user_one.sent == [expected]
     assert user_two.sent == [expected]
+
+
+def test_connection_manager_disconnect_is_idempotent():
+    manager = ConnectionManager()
+    ws_one = DummyWebSocket()
+    ws_two = DummyWebSocket()
+    unregistered = DummyWebSocket()
+
+    assert asyncio.run(manager.connect(10, ws_one)) is True
+    assert asyncio.run(manager.connect(10, ws_two)) is True
+    assert manager._total_count == 2
+
+    manager.disconnect(10, ws_one)
+    manager.disconnect(10, ws_one)
+    manager.disconnect(10, unregistered)
+    manager.disconnect(999, unregistered)
+    assert manager._total_count == 1
+    assert manager.active_connections[10] == [ws_two]
+    assert 999 not in manager.active_connections
+
+    manager.disconnect(10, ws_two)
+    manager.disconnect(10, ws_two)
+    assert manager._total_count == 0
+    assert 10 not in manager.active_connections
+
+
+def test_connection_manager_broadcast_uses_snapshot_during_concurrent_disconnect():
+    manager = ConnectionManager()
+    ws_two = DummyWebSocket()
+
+    class DisconnectingWebSocket(DummyWebSocket):
+        async def send_text(self, payload: str) -> None:
+            manager.disconnect(11, self)
+            await super().send_text(payload)
+
+    ws_one = DisconnectingWebSocket()
+    assert asyncio.run(manager.connect(11, ws_one)) is True
+    assert asyncio.run(manager.connect(11, ws_two)) is True
+
+    message = {"type": "track_updated", "track_id": 11}
+    asyncio.run(manager.broadcast(11, message))
+
+    assert ws_two.sent == [json.dumps(message)]
+    assert manager.active_connections[11] == [ws_two]
+    assert manager._total_count == 1
+
+
+def test_user_connection_manager_disconnect_idempotent_and_broadcast_snapshot():
+    manager = UserConnectionManager()
+    ws_two = DummyWebSocket()
+
+    class DisconnectingWebSocket(DummyWebSocket):
+        async def send_text(self, payload: str) -> None:
+            manager.disconnect(5, self)
+            await super().send_text(payload)
+
+    ws_one = DisconnectingWebSocket()
+    assert asyncio.run(manager.connect(5, ws_one)) is True
+    assert asyncio.run(manager.connect(5, ws_two)) is True
+
+    payload = {"type": "notifications_updated"}
+    asyncio.run(manager.broadcast(5, payload))
+
+    assert ws_two.sent == [json.dumps(payload)]
+    assert manager.active_connections[5] == [ws_two]
+    assert manager._total_count == 1
+
+    manager.disconnect(5, ws_one)
+    manager.disconnect(999, ws_one)
+    assert manager._total_count == 1
+    assert 999 not in manager.active_connections
+
+    manager.disconnect(5, ws_two)
+    manager.disconnect(5, ws_two)
+    assert manager._total_count == 0
+    assert 5 not in manager.active_connections

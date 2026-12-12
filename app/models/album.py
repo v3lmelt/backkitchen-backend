@@ -83,6 +83,38 @@ class Album(Base):
     webhook_deliveries: Mapped[list["WebhookDelivery"]] = relationship(  # noqa: F821
         "WebhookDelivery", back_populates="album", cascade="all, delete-orphan"
     )
+    invite_codes: Mapped[list["AlbumInviteCode"]] = relationship(
+        "AlbumInviteCode", back_populates="album", cascade="all, delete-orphan"
+    )
 
     def __repr__(self) -> str:
         return f"<Album(id={self.id}, title='{self.title}')>"
+
+
+class AlbumInviteCode(Base):
+    __tablename__ = "album_invite_codes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    album_id: Mapped[int] = mapped_column(Integer, ForeignKey("albums.id"), nullable=False, index=True)
+    code: Mapped[str] = mapped_column(String(16), unique=True, index=True, nullable=False)
+    role: Mapped[str] = mapped_column(String(30), nullable=False, default="member")
+    join_circle: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="0",
+    )
+    created_by: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+        server_default="1",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+    album: Mapped["Album"] = relationship("Album", back_populates="invite_codes")
+    created_by_user: Mapped["User"] = relationship("User", foreign_keys=[created_by])  # noqa: F821

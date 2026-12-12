@@ -11,9 +11,15 @@ from app.models.circle import Circle, CircleMember
 from app.models.issue import IssuePhase, IssueStatus
 from app.models.master_delivery import MasterDelivery
 from app.models.stage_assignment import StageAssignment
+from app.models.track import RejectionMode
+from app.services.circle_membership import (
+    ASSIGNMENT_CANCEL_REASON_CIRCLE_MEMBERSHIP_REVOKED,
+    revoke_circle_member_resource_access,
+)
 from app.workflow_defaults import DEFAULT_WORKFLOW_CONFIG
 from app.workflow_engine import (
     _notify_assigned_reviewers,
+    ASSIGNMENT_CANCEL_REASON_QUORUM_MET,
     ASSIGNMENT_CANCEL_REASON_REASSIGNED,
     ASSIGNMENT_CANCEL_REASON_SUPERSEDED,
     StepDef,
@@ -27,6 +33,7 @@ from app.workflow_engine import (
     execute_transition,
     migrate_tracks_on_workflow_change,
     parse_workflow_config,
+    settle_quorum_reached_review_tracks,
 )
 
 
@@ -126,7 +133,7 @@ def test_assign_reviewers_auto_filters_non_circle_members(db_session, factory):
     album = factory.album(
         producer=producer,
         mastering_engineer=mastering,
-        members=[submitter, outsider],
+        members=[submitter],
     )
     track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=None)
     circle = Circle(
@@ -1193,3 +1200,602 @@ def test_notify_transition_to_review_step_notifies_all_assigned_reviewers(monkey
         recipients.update(notification["recipients"])
     assert reviewer_a.id in recipients
     assert reviewer_b.id in recipients
+
+
+# ── P1 #5: Auto-settled peer review stalls, deadlocks & aggregation ──────────
+
+
+@pytest.mark.parametrize(
+    ("first_vote", "second_vote"),
+    [
+        ("pass", "needs_revision"),
+        ("needs_revision", "pass"),
+        ("needs_revision", "needs_revision"),
+    ],
+)
+def test_first_revision_request_settles_symmetrically_at_quorum(
+    db_session,
+    factory,
+    first_vote,
+    second_vote,
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer_a = factory.user(username="reviewer_a")
+    reviewer_b = factory.user(username="reviewer_b")
+    workflow_config = {
+        "version": 2,
+        "steps": [
+            {
+                "id": "peer_review",
+                "label": "Peer Review",
+                "type": "review",
+                "ui_variant": "peer_review",
+                "assignee_role": "peer_reviewer",
+                "order": 0,
+                "transitions": {"pass": "producer_gate", "needs_revision": "peer_revision"},
+                "assignment_mode": "manual",
+                "required_reviewer_count": 2,
+                "revision_step": "peer_revision",
+                "revision_decision_policy": "first_revision_request",
+            },
+            {
+                "id": "peer_revision",
+                "label": "Peer Revision",
+                "type": "revision",
+                "assignee_role": "submitter",
+                "order": 1,
+                "return_to": "peer_review",
+                "transitions": {},
+            },
+            {
+                "id": "producer_gate",
+                "label": "Producer Gate",
+                "type": "approval",
+                "ui_variant": "producer_gate",
+                "assignee_role": "producer",
+                "order": 2,
+                "transitions": {"approve": "__completed"},
+            },
+        ],
+    }
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[submitter, reviewer_a, reviewer_b],
+        workflow_config=workflow_config,
+    )
+    track = factory.track(album=album, submitter=submitter, status="peer_review")
+    db_session.add_all([
+        StageAssignment(track_id=track.id, stage_id="peer_review", user_id=reviewer_a.id, status="pending"),
+        StageAssignment(track_id=track.id, stage_id="peer_review", user_id=reviewer_b.id, status="pending"),
+    ])
+    db_session.commit()
+
+    execute_transition(db_session, album, track, reviewer_a, first_vote, BackgroundTasks())
+    assert track.status == "peer_review"
+
+    execute_transition(db_session, album, track, reviewer_b, second_vote, BackgroundTasks())
+    assert track.status == "peer_revision"
+
+
+def test_lowering_required_reviewer_count_settles_quorum_and_preserves_revision_vote(
+    db_session,
+    factory,
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer_a = factory.user(username="reviewer_a")
+    reviewer_b = factory.user(username="reviewer_b")
+
+    old_config = {
+        "version": 2,
+        "steps": [
+            {
+                "id": "peer_review",
+                "label": "Peer Review",
+                "type": "review",
+                "ui_variant": "peer_review",
+                "assignee_role": "peer_reviewer",
+                "order": 0,
+                "transitions": {"pass": "producer_gate", "needs_revision": "peer_revision"},
+                "assignment_mode": "auto",
+                "reviewer_pool": [reviewer_a.id, reviewer_b.id],
+                "required_reviewer_count": 2,
+                "revision_step": "peer_revision",
+            },
+            {
+                "id": "peer_revision",
+                "label": "Peer Revision",
+                "type": "revision",
+                "assignee_role": "submitter",
+                "order": 1,
+                "return_to": "peer_review",
+                "transitions": {},
+            },
+            {
+                "id": "producer_gate",
+                "label": "Producer Gate",
+                "type": "approval",
+                "ui_variant": "producer_gate",
+                "assignee_role": "producer",
+                "order": 2,
+                "transitions": {"approve": "__completed"},
+            },
+        ],
+    }
+    new_config = copy.deepcopy(old_config)
+    new_config["steps"][0]["required_reviewer_count"] = 1
+
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[submitter, reviewer_a, reviewer_b],
+        workflow_config=old_config,
+    )
+    now = datetime.now(timezone.utc)
+
+    # Track 1: R1 already voted needs_revision, R2 still pending -> lowering required count to 1 settles it.
+    track_migrate = factory.track(album=album, submitter=submitter, status="peer_review")
+    a1 = StageAssignment(
+        track_id=track_migrate.id,
+        stage_id="peer_review",
+        user_id=reviewer_a.id,
+        status="completed",
+        decision="needs_revision",
+        assigned_at=now,
+        completed_at=now,
+    )
+    a2 = StageAssignment(
+        track_id=track_migrate.id,
+        stage_id="peer_review",
+        user_id=reviewer_b.id,
+        status="pending",
+        assigned_at=now,
+    )
+    db_session.add_all([a1, a2])
+    db_session.commit()
+
+    album.workflow_config = json.dumps(new_config)
+    migrate_tracks_on_workflow_change(db_session, album, old_config, new_config, background_tasks=None)
+    db_session.commit()
+    db_session.refresh(track_migrate)
+    db_session.refresh(a1)
+    db_session.refresh(a2)
+
+    assert track_migrate.status == "peer_revision"
+    assert a1.status == "completed"
+    assert a2.status == "cancelled"
+    assert a2.cancellation_reason == ASSIGNMENT_CANCEL_REASON_QUORUM_MET
+
+    # Track 2: Even if execute_transition runs directly when required_reviewer_count==1 with an
+    # earlier needs_revision vote present, the second reviewer's "pass" must NOT drop needs_revision.
+    track_direct = factory.track(album=album, submitter=submitter, status="peer_review")
+    db_session.add_all([
+        StageAssignment(
+            track_id=track_direct.id,
+            stage_id="peer_review",
+            user_id=reviewer_a.id,
+            status="completed",
+            decision="needs_revision",
+            assigned_at=now,
+            completed_at=now,
+        ),
+        StageAssignment(
+            track_id=track_direct.id,
+            stage_id="peer_review",
+            user_id=reviewer_b.id,
+            status="pending",
+            assigned_at=now,
+        ),
+    ])
+    db_session.commit()
+
+    execute_transition(db_session, album, track_direct, reviewer_b, "pass", BackgroundTasks())
+    assert track_direct.status == "peer_revision"
+
+
+@pytest.mark.parametrize(
+    ("first_vote", "second_vote"),
+    [
+        ("reject", "pass"),
+        ("pass", "reject"),
+        ("reject", "needs_revision"),
+        ("needs_revision", "reject"),
+    ],
+)
+def test_custom_multi_outcome_review_step_deterministically_prioritizes_reject(
+    db_session,
+    factory,
+    first_vote,
+    second_vote,
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer_a = factory.user(username="reviewer_a")
+    reviewer_b = factory.user(username="reviewer_b")
+    workflow_config = {
+        "version": 2,
+        "steps": [
+            {
+                "id": "custom_review",
+                "label": "Custom Review",
+                "type": "review",
+                "ui_variant": "generic",
+                "assignee_role": "peer_reviewer",
+                "order": 0,
+                "transitions": {
+                    "pass": "producer_gate",
+                    "needs_revision": "custom_revision",
+                    "reject": "__rejected",
+                },
+                "assignment_mode": "manual",
+                "required_reviewer_count": 2,
+                "revision_step": "custom_revision",
+            },
+            {
+                "id": "custom_revision",
+                "label": "Custom Revision",
+                "type": "revision",
+                "assignee_role": "submitter",
+                "order": 1,
+                "return_to": "custom_review",
+                "transitions": {},
+            },
+            {
+                "id": "producer_gate",
+                "label": "Producer Gate",
+                "type": "approval",
+                "assignee_role": "producer",
+                "order": 2,
+                "transitions": {"approve": "__completed"},
+            },
+        ],
+    }
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[submitter, reviewer_a, reviewer_b],
+        workflow_config=workflow_config,
+    )
+    track = factory.track(album=album, submitter=submitter, status="custom_review")
+    db_session.add_all([
+        StageAssignment(track_id=track.id, stage_id="custom_review", user_id=reviewer_a.id, status="pending"),
+        StageAssignment(track_id=track.id, stage_id="custom_review", user_id=reviewer_b.id, status="pending"),
+    ])
+    db_session.commit()
+
+    execute_transition(db_session, album, track, reviewer_a, first_vote, BackgroundTasks())
+    assert track.status == "custom_review"
+
+    execute_transition(db_session, album, track, reviewer_b, second_vote, BackgroundTasks())
+    assert track.status == "rejected"
+    assert track.rejection_mode == RejectionMode.FINAL
+
+
+def test_mastering_multi_reviewer_step_preserves_revision_type_and_falls_back_safely(
+    db_session,
+    factory,
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer_a = factory.user(username="reviewer_a")
+    reviewer_b = factory.user(username="reviewer_b")
+    workflow_config = {
+        "version": 2,
+        "steps": [
+            {
+                "id": "mastering_review",
+                "label": "Mastering Review",
+                "type": "review",
+                "ui_variant": "mastering",
+                "assignee_role": "peer_reviewer",
+                "order": 0,
+                "transitions": {
+                    "pass": "final_review",
+                    "request_revision": "mastering_revision",
+                },
+                "assignment_mode": "manual",
+                "required_reviewer_count": 2,
+                "revision_step": "mastering_revision",
+            },
+            {
+                "id": "mastering_revision",
+                "label": "Mastering Revision",
+                "type": "revision",
+                "assignee_role": "submitter",
+                "order": 1,
+                "return_to": "mastering_review",
+                "transitions": {},
+            },
+            {
+                "id": "final_review",
+                "label": "Final Review",
+                "type": "approval",
+                "ui_variant": "final_review",
+                "assignee_role": "producer",
+                "order": 2,
+                "transitions": {},
+            },
+        ],
+    }
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[submitter, reviewer_a, reviewer_b],
+        workflow_config=workflow_config,
+    )
+
+    # Case 1: R1 specifies revision_type="stem_files", R2 votes "pass" without revision_type.
+    track_preserved = factory.track(album=album, submitter=submitter, status="mastering_review")
+    db_session.add_all([
+        StageAssignment(track_id=track_preserved.id, stage_id="mastering_review", user_id=reviewer_a.id, status="pending"),
+        StageAssignment(track_id=track_preserved.id, stage_id="mastering_review", user_id=reviewer_b.id, status="pending"),
+    ])
+    db_session.commit()
+
+    execute_transition(
+        db_session, album, track_preserved, reviewer_a, "request_revision",
+        BackgroundTasks(), revision_type="stem_files",
+    )
+    assert track_preserved.status == "mastering_review"
+    assert track_preserved.requested_revision_type == "stem_files"
+
+    execute_transition(db_session, album, track_preserved, reviewer_b, "pass", BackgroundTasks())
+    assert track_preserved.status == "mastering_revision"
+    assert track_preserved.requested_revision_type == "stem_files"
+
+    # Case 2: R1 had no revision_type recorded, R2 votes "pass" -> safe fallback to "source_audio".
+    track_fallback = factory.track(album=album, submitter=submitter, status="mastering_review")
+    now = datetime.now(timezone.utc)
+    db_session.add_all([
+        StageAssignment(
+            track_id=track_fallback.id,
+            stage_id="mastering_review",
+            user_id=reviewer_a.id,
+            status="completed",
+            decision="request_revision",
+            assigned_at=now,
+            completed_at=now,
+        ),
+        StageAssignment(
+            track_id=track_fallback.id,
+            stage_id="mastering_review",
+            user_id=reviewer_b.id,
+            status="pending",
+            assigned_at=now,
+        ),
+    ])
+    db_session.commit()
+
+    execute_transition(db_session, album, track_fallback, reviewer_b, "pass", BackgroundTasks())
+    assert track_fallback.status == "mastering_revision"
+    assert track_fallback.requested_revision_type == "source_audio"
+
+
+def test_settle_quorum_reached_review_tracks_settles_only_stuck_quorum_tracks(db_session, factory):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer_a = factory.user(username="reviewer_a")
+    reviewer_b = factory.user(username="reviewer_b")
+    workflow_config = copy.deepcopy(DEFAULT_WORKFLOW_CONFIG)
+    next(s for s in workflow_config["steps"] if s["id"] == "peer_review")["required_reviewer_count"] = 2
+
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[submitter, reviewer_a, reviewer_b],
+        workflow_config=workflow_config,
+    )
+    now = datetime.now(timezone.utc)
+    stuck_track = factory.track(album=album, submitter=submitter, status="peer_review")
+    waiting_track = factory.track(album=album, submitter=submitter, status="peer_review")
+    db_session.add_all([
+        StageAssignment(
+            track_id=stuck_track.id, stage_id="peer_review", user_id=reviewer_a.id,
+            status="completed", decision="pass", assigned_at=now, completed_at=now,
+        ),
+        StageAssignment(
+            track_id=stuck_track.id, stage_id="peer_review", user_id=reviewer_b.id,
+            status="completed", decision="needs_revision", assigned_at=now, completed_at=now,
+        ),
+        StageAssignment(
+            track_id=waiting_track.id, stage_id="peer_review", user_id=reviewer_a.id,
+            status="completed", decision="pass", assigned_at=now, completed_at=now,
+        ),
+        StageAssignment(
+            track_id=waiting_track.id, stage_id="peer_review", user_id=reviewer_b.id,
+            status="pending", assigned_at=now,
+        ),
+    ])
+    db_session.commit()
+
+    settled_count = settle_quorum_reached_review_tracks(db_session)
+    db_session.commit()
+    db_session.refresh(stuck_track)
+    db_session.refresh(waiting_track)
+
+    assert settled_count == 1
+    assert stuck_track.status == "peer_revision"
+    assert waiting_track.status == "peer_review"
+
+
+def test_revoke_circle_member_settles_review_track_meeting_quorum(db_session, factory):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    reviewer_a = factory.user(username="reviewer_a")
+    reviewer_b = factory.user(username="reviewer_b")
+
+    circle = Circle(name="Revoke Settle Circle", created_by=producer.id)
+    db_session.add(circle)
+    db_session.flush()
+    db_session.add_all([
+        CircleMember(circle_id=circle.id, user_id=producer.id, role="owner"),
+        CircleMember(circle_id=circle.id, user_id=submitter.id, role="member"),
+        CircleMember(circle_id=circle.id, user_id=reviewer_a.id, role="member"),
+        CircleMember(circle_id=circle.id, user_id=reviewer_b.id, role="member"),
+    ])
+    workflow_config = copy.deepcopy(DEFAULT_WORKFLOW_CONFIG)
+    peer_step = next(s for s in workflow_config["steps"] if s["id"] == "peer_review")
+    peer_step["assignment_mode"] = "fixed"
+    peer_step["reviewer_pool"] = [reviewer_a.id, reviewer_b.id]
+
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[submitter, reviewer_a, reviewer_b],
+        workflow_config=workflow_config,
+    )
+    album.circle_id = circle.id
+    track = factory.track(album=album, submitter=submitter, status="peer_review")
+    now = datetime.now(timezone.utc)
+    a1 = StageAssignment(
+        track_id=track.id, stage_id="peer_review", user_id=reviewer_a.id,
+        status="completed", decision="pass", assigned_at=now, completed_at=now,
+    )
+    a2 = StageAssignment(
+        track_id=track.id, stage_id="peer_review", user_id=reviewer_b.id,
+        status="pending", assigned_at=now,
+    )
+    db_session.add_all([a1, a2])
+    db_session.commit()
+
+    revoke_circle_member_resource_access(db_session, circle.id, reviewer_b.id)
+    db_session.commit()
+    db_session.refresh(track)
+    db_session.refresh(a2)
+
+    assert a2.status == "cancelled"
+    assert a2.cancellation_reason == ASSIGNMENT_CANCEL_REASON_CIRCLE_MEMBERSHIP_REVOKED
+    assert track.status == "producer_gate"
+
+
+# ── P1 #6: execute_reopen downstream StageAssignment safety ──────────────────
+
+
+def test_execute_reopen_downstream_dedupes_and_never_resurrects_removed_or_ineligible_reviewers(
+    db_session,
+    factory,
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    r_reassigned_then_done = factory.user(username="r_reassigned_then_done")
+    r_quorum_then_done = factory.user(username="r_quorum_then_done")
+    r_flex_removed = factory.user(username="r_flex_removed")
+    r_circle_revoked = factory.user(username="r_circle_revoked")
+    r_reassigned_only = factory.user(username="r_reassigned_only")
+    r_superseded_only = factory.user(username="r_superseded_only")
+    r_suspended = factory.user(username="r_suspended")
+    r_left_album = factory.user(username="r_left_album")
+
+    r_suspended.suspended_at = datetime.now(timezone.utc)
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[
+            submitter,
+            r_reassigned_then_done,
+            r_quorum_then_done,
+            r_flex_removed,
+            r_circle_revoked,
+            r_reassigned_only,
+            r_superseded_only,
+            r_suspended,
+            # r_left_album intentionally omitted from album members
+        ],
+        workflow_config=copy.deepcopy(DEFAULT_WORKFLOW_CONFIG),
+    )
+    track = factory.track(
+        album=album,
+        submitter=submitter,
+        status="completed",
+        workflow_cycle=1,
+    )
+    t0 = datetime.now(timezone.utc) - timedelta(hours=3)
+    t1 = datetime.now(timezone.utc) - timedelta(hours=2)
+    t2 = datetime.now(timezone.utc) - timedelta(hours=1)
+
+    rows = [
+        # Duplicate user with reassigned + completed (previously crashed with IntegrityError)
+        StageAssignment(
+            track_id=track.id, stage_id="peer_review", user_id=r_reassigned_then_done.id,
+            status="cancelled", cancellation_reason=ASSIGNMENT_CANCEL_REASON_REASSIGNED, assigned_at=t0,
+        ),
+        StageAssignment(
+            track_id=track.id, stage_id="peer_review", user_id=r_reassigned_then_done.id,
+            status="completed", decision="pass", assigned_at=t1, completed_at=t2,
+        ),
+        # Duplicate user with quorum_met + completed (previously crashed with IntegrityError)
+        StageAssignment(
+            track_id=track.id, stage_id="peer_review", user_id=r_quorum_then_done.id,
+            status="cancelled", cancellation_reason=ASSIGNMENT_CANCEL_REASON_QUORUM_MET, assigned_at=t0,
+        ),
+        StageAssignment(
+            track_id=track.id, stage_id="peer_review", user_id=r_quorum_then_done.id,
+            status="completed", decision="pass", assigned_at=t1, completed_at=t2,
+        ),
+        # Non-reopenable cancelled rows that must NEVER be resurrected
+        StageAssignment(
+            track_id=track.id, stage_id="peer_review", user_id=r_flex_removed.id,
+            status="cancelled", cancellation_reason="flexible_removed", assigned_at=t0,
+        ),
+        StageAssignment(
+            track_id=track.id, stage_id="peer_review", user_id=r_circle_revoked.id,
+            status="cancelled", cancellation_reason=ASSIGNMENT_CANCEL_REASON_CIRCLE_MEMBERSHIP_REVOKED, assigned_at=t0,
+        ),
+        StageAssignment(
+            track_id=track.id, stage_id="peer_review", user_id=r_reassigned_only.id,
+            status="cancelled", cancellation_reason=ASSIGNMENT_CANCEL_REASON_REASSIGNED, assigned_at=t0,
+        ),
+        StageAssignment(
+            track_id=track.id, stage_id="peer_review", user_id=r_superseded_only.id,
+            status="cancelled", cancellation_reason=ASSIGNMENT_CANCEL_REASON_SUPERSEDED, assigned_at=t0,
+        ),
+        # Ineligible completed reviewers (suspended / removed from album scope) -> must be cancelled
+        StageAssignment(
+            track_id=track.id, stage_id="peer_review", user_id=r_suspended.id,
+            status="completed", decision="pass", assigned_at=t1, completed_at=t2,
+        ),
+        StageAssignment(
+            track_id=track.id, stage_id="peer_review", user_id=r_left_album.id,
+            status="completed", decision="pass", assigned_at=t1, completed_at=t2,
+        ),
+    ]
+    db_session.add_all(rows)
+    db_session.commit()
+
+    # Reopening to "intake" makes "peer_review" a downstream stage in later_stage_ids.
+    execute_reopen(db_session, album, track, producer, "intake")
+    db_session.commit()
+
+    all_rows = db_session.scalars(
+        select(StageAssignment).where(
+            StageAssignment.track_id == track.id,
+            StageAssignment.stage_id == "peer_review",
+        )
+    ).all()
+    pending_rows = [r for r in all_rows if r.status == "pending"]
+    cancelled_by_user: dict[int, list[str | None]] = {}
+    for r in all_rows:
+        if r.status == "cancelled":
+            cancelled_by_user.setdefault(r.user_id, []).append(r.cancellation_reason)
+
+    assert {r.user_id for r in pending_rows} == {r_reassigned_then_done.id, r_quorum_then_done.id}
+    assert len(pending_rows) == 2
+    assert all(r.decision is None and r.completed_at is None and r.cancellation_reason is None for r in pending_rows)
+
+    assert cancelled_by_user[r_reassigned_then_done.id] == [ASSIGNMENT_CANCEL_REASON_REASSIGNED]
+    assert cancelled_by_user[r_quorum_then_done.id] == [ASSIGNMENT_CANCEL_REASON_QUORUM_MET]
+    assert cancelled_by_user[r_flex_removed.id] == ["flexible_removed"]
+    assert cancelled_by_user[r_circle_revoked.id] == [ASSIGNMENT_CANCEL_REASON_CIRCLE_MEMBERSHIP_REVOKED]
+    assert cancelled_by_user[r_reassigned_only.id] == [ASSIGNMENT_CANCEL_REASON_REASSIGNED]
+    assert cancelled_by_user[r_superseded_only.id] == [ASSIGNMENT_CANCEL_REASON_SUPERSEDED]
+    assert cancelled_by_user[r_suspended.id] == [ASSIGNMENT_CANCEL_REASON_SUPERSEDED]
+    assert cancelled_by_user[r_left_album.id] == [ASSIGNMENT_CANCEL_REASON_SUPERSEDED]

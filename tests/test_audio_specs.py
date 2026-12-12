@@ -90,7 +90,16 @@ def test_r2_delivery_has_no_handoff_gate_and_worker_probes_download(client, fact
         downloaded.append(key)
         return local
     monkeypatch.setattr(settings, "R2_ENABLED", True)
-    monkeypatch.setitem(sys.modules, "app.services.r2", SimpleNamespace(object_exists=lambda key: True, download_to_temp=download))
+    monkeypatch.setitem(
+        sys.modules,
+        "app.services.r2",
+        SimpleNamespace(
+            object_exists=lambda key: True,
+            get_object_size=lambda key: 128,
+            delete_object=lambda key: None,
+            download_to_temp=download,
+        ),
+    )
     key = f"tracks/{track.id}/master/1/master.wav"
     response = client.post(f"/api/tracks/{track.id}/master-deliveries/confirm-upload", headers=auth_headers(engineer), json={"upload_id":"test", "object_key":key})
     assert response.status_code == 200, response.text
