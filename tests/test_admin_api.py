@@ -7,7 +7,7 @@ from app.models.album_member import AlbumMember
 from app.models.circle import Circle, CircleMember
 from app.models.reopen_request import ReopenRequest
 from app.models.stage_assignment import StageAssignment
-from app.models.track import TrackStatus
+from app.models.track import Track, TrackStatus
 
 
 def test_list_users_unauthenticated(client):
@@ -556,3 +556,151 @@ def test_admin_user_governance_still_requires_reason(client, factory, auth_heade
     )
 
     assert response.status_code == 422
+
+
+def test_admin_archive_and_restore_track_expose_archived_at(
+    client,
+    factory,
+    auth_headers,
+):
+    admin_user = factory.user(username="admin-archive-read", admin_role="operator", is_admin=True)
+    producer = factory.user(username="archive-read-producer", role="producer")
+    mastering = factory.user(username="archive-read-master", role="mastering_engineer")
+    submitter = factory.user(username="archive-read-submitter")
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[producer, submitter],
+    )
+    track = factory.track(album=album, submitter=submitter, status="intake")
+
+    archive_resp = client.post(
+        f"/api/admin/tracks/{track.id}/archive",
+        headers=auth_headers(admin_user),
+        json={"reason": "Out of scope"},
+    )
+    assert archive_resp.status_code == 200
+    assert archive_resp.json()["archived_at"] is not None
+
+    detail_resp = client.get(
+        f"/api/tracks/{track.id}",
+        headers=auth_headers(producer),
+    )
+    assert detail_resp.status_code == 200
+    assert detail_resp.json()["track"]["archived_at"] is not None
+
+    list_resp = client.get(
+        f"/api/admin/albums/{album.id}/tracks",
+        headers=auth_headers(admin_user),
+    )
+    assert list_resp.status_code == 200
+    listed = {item["id"]: item for item in list_resp.json()}
+    assert listed[track.id]["archived_at"] is not None
+
+    restore_resp = client.post(
+        f"/api/admin/tracks/{track.id}/restore",
+        headers=auth_headers(admin_user),
+        json={"reason": "Back in scope"},
+    )
+    assert restore_resp.status_code == 200
+    assert restore_resp.json()["archived_at"] is None
+
+    restored_detail = client.get(
+        f"/api/tracks/{track.id}",
+        headers=auth_headers(producer),
+    )
+    assert restored_detail.status_code == 200
+    assert restored_detail.json()["track"]["archived_at"] is None
+
+    restored_list = client.get(
+        f"/api/admin/albums/{album.id}/tracks",
+        headers=auth_headers(admin_user),
+    )
+    assert restored_list.status_code == 200
+    restored_items = {item["id"]: item for item in restored_list.json()}
+    assert restored_items[track.id]["archived_at"] is None
+
+
+def test_hard_delete_track_after_admin_archive_preserves_audit_log(
+    client,
+    db_session,
+    factory,
+    auth_headers,
+):
+    admin_user = factory.user(username="admin-del-audit", admin_role="operator", is_admin=True)
+    producer = factory.user(username="del-audit-producer", role="producer")
+    mastering = factory.user(username="del-audit-master", role="mastering_engineer")
+    submitter = factory.user(username="del-audit-submitter")
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[producer, submitter],
+    )
+
+    admin_del_track = factory.track(album=album, submitter=submitter, status="intake")
+    route_del_track = factory.track(album=album, submitter=submitter, status="intake")
+    assert admin_del_track.id != route_del_track.id
+
+    archive_resp1 = client.post(
+        f"/api/admin/tracks/{admin_del_track.id}/archive",
+        headers=auth_headers(admin_user),
+        json={"reason": "Archive before admin delete"},
+    )
+    assert archive_resp1.status_code == 200
+    archive_audit1 = db_session.scalar(
+        select(AdminAuditLog)
+        .where(
+            AdminAuditLog.action == "track_archived",
+            AdminAuditLog.entity_id == admin_del_track.id,
+        )
+        .order_by(AdminAuditLog.id.desc())
+    )
+    assert archive_audit1 is not None
+    assert archive_audit1.track_id == admin_del_track.id
+    archive_audit1_id = archive_audit1.id
+    admin_del_track_id = admin_del_track.id
+
+    del_resp1 = client.delete(
+        f"/api/admin/tracks/{admin_del_track_id}",
+        headers=auth_headers(admin_user),
+    )
+    assert del_resp1.status_code == 204
+
+    db_session.expire_all()
+    assert db_session.get(Track, admin_del_track_id) is None
+    kept_audit1 = db_session.get(AdminAuditLog, archive_audit1_id)
+    assert kept_audit1 is not None
+    assert kept_audit1.track_id is None
+    assert kept_audit1.entity_id == admin_del_track_id
+
+    archive_resp2 = client.post(
+        f"/api/admin/tracks/{route_del_track.id}/archive",
+        headers=auth_headers(admin_user),
+        json={"reason": "Archive before producer delete"},
+    )
+    assert archive_resp2.status_code == 200
+    archive_audit2 = db_session.scalar(
+        select(AdminAuditLog)
+        .where(
+            AdminAuditLog.action == "track_archived",
+            AdminAuditLog.entity_id == route_del_track.id,
+        )
+        .order_by(AdminAuditLog.id.desc())
+    )
+    assert archive_audit2 is not None
+    assert archive_audit2.track_id == route_del_track.id
+    archive_audit2_id = archive_audit2.id
+    route_del_track_id = route_del_track.id
+
+    del_resp2 = client.delete(
+        f"/api/tracks/{route_del_track_id}",
+        headers=auth_headers(producer),
+    )
+    assert del_resp2.status_code == 204
+
+    db_session.expire_all()
+    assert db_session.get(Track, route_del_track_id) is None
+    kept_audit2 = db_session.get(AdminAuditLog, archive_audit2_id)
+    assert kept_audit2 is not None
+    assert kept_audit2.track_id is None
+    assert kept_audit2.entity_id == route_del_track_id

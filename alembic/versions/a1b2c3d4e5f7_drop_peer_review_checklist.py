@@ -80,4 +80,16 @@ def downgrade() -> None:
             sa.Column("label", sa.String(length=100), nullable=False),
             sa.Column("passed", sa.Boolean(), nullable=False),
             sa.Column("note", sa.Text(), nullable=True),
+            sa.Column(
+                "created_at",
+                sa.DateTime(),
+                nullable=False,
+                server_default=sa.text("CURRENT_TIMESTAMP"),
+            ),
         )
+
+    inspector = sa.inspect(bind)
+    if inspector.has_table("checklist_items"):
+        existing_indexes = {idx["name"] for idx in inspector.get_indexes("checklist_items")}
+        if "ix_checklist_items_id" not in existing_indexes:
+            op.create_index("ix_checklist_items_id", "checklist_items", ["id"])

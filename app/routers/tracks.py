@@ -124,7 +124,7 @@ from app.track_permissions import (
     should_anonymize_track,
 )
 from app.track_serializers import build_track_detail, build_track_read
-from app.workflow_user_scope import album_reviewer_scope_user_ids, circle_workflow_user_ids
+from app.workflow_user_scope import album_reviewer_scope_user_ids
 
 router = APIRouter(prefix="/api/tracks", tags=["tracks"])
 logger = logging.getLogger(__name__)
@@ -274,7 +274,7 @@ def _validated_composer_ids(
             detail=f"Users {sorted(invalid_active_ids)} are not active platform users.",
         )
     if album.circle_id is not None:
-        circle_user_ids = circle_workflow_user_ids(db, album.circle_id)
+        circle_user_ids = album_reviewer_scope_user_ids(db, album)
         invalid_circle_ids = [user_id for user_id in ordered if user_id not in circle_user_ids]
         if invalid_circle_ids:
             raise HTTPException(
@@ -695,6 +695,11 @@ def _validate_audio_extension(filename: str) -> str:
 def _validate_audio_size(file_size: int) -> None:
     from app.config import MAX_AUDIO_UPLOAD_SIZE
 
+    if file_size <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="File size must be greater than zero.",
+        )
     if file_size > MAX_AUDIO_UPLOAD_SIZE:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -707,10 +712,17 @@ def _ensure_r2_enabled() -> None:
         raise HTTPException(status_code=501, detail="R2 storage is not enabled.")
 
 
-def _presign_upload(object_key: str, content_type: str) -> PresignedUploadResponse:
+def _presign_upload(
+    object_key: str,
+    content_type: str,
+    content_length: int | None = None,
+) -> PresignedUploadResponse:
     from app.services.r2 import generate_upload_url
 
-    upload_url = generate_upload_url(object_key, content_type)
+    if content_length is not None:
+        upload_url = generate_upload_url(object_key, content_type, content_length=content_length)
+    else:
+        upload_url = generate_upload_url(object_key, content_type)
     return PresignedUploadResponse(
         upload_url=upload_url,
         object_key=object_key,
@@ -732,10 +744,21 @@ def _extract_r2_metadata(object_key: str) -> tuple[float | None, int | None, int
 
 
 def _verify_r2_object(object_key: str) -> None:
-    from app.services.r2 import object_exists
+    from app.config import MAX_AUDIO_UPLOAD_SIZE
+    from app.services.r2 import delete_object, get_object_size
 
-    if not object_exists(object_key):
+    size = get_object_size(object_key)
+    if size is None:
         raise HTTPException(status_code=400, detail="Upload not found in R2. The file may not have been uploaded yet.")
+    if size <= 0:
+        delete_object(object_key)
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if size > MAX_AUDIO_UPLOAD_SIZE:
+        delete_object(object_key)
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File too large. Maximum size is {MAX_AUDIO_UPLOAD_SIZE // (1024 * 1024)} MB.",
+        )
 
 
 def _validate_r2_object_key(object_key: str, *, expected_prefix: str) -> None:
@@ -781,7 +804,7 @@ def request_track_upload(
         params.filename,
         params.file_size,
     )
-    return _presign_upload(object_key, params.content_type)
+    return _presign_upload(object_key, params.content_type, content_length=params.file_size)
 
 
 @router.post("/confirm-upload", response_model=TrackRead)
@@ -960,7 +983,7 @@ def request_source_version_upload(
         params.filename,
         params.file_size,
     )
-    return _presign_upload(object_key, params.content_type)
+    return _presign_upload(object_key, params.content_type, content_length=params.file_size)
 
 
 @router.post("/{track_id}/source-versions/confirm-upload", response_model=TrackRead)
@@ -1035,7 +1058,7 @@ def request_source_followup_upload(
     from app.services.r2 import make_object_key
 
     object_key = make_object_key(f"tracks/{track_id}/source-followups", current_user.id, params.filename)
-    return _presign_upload(object_key, params.content_type)
+    return _presign_upload(object_key, params.content_type, content_length=params.file_size)
 
 
 @router.post("/{track_id}/source-followups/confirm-upload", response_model=TrackRead)
@@ -1100,7 +1123,7 @@ def request_master_delivery_upload(
     if delivery is not None:
         delivery_number = delivery.delivery_number + 1
     object_key = make_object_key(f"tracks/{track_id}/master", delivery_number, params.filename)
-    return _presign_upload(object_key, params.content_type)
+    return _presign_upload(object_key, params.content_type, content_length=params.file_size)
 
 
 @router.post("/{track_id}/master-deliveries/confirm-upload", response_model=TrackRead)

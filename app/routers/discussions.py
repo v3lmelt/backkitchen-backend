@@ -257,6 +257,8 @@ def request_discussion_audio_upload(
         ext = Path(file_params.filename).suffix.lower()
         if ext not in ALLOWED_AUDIO_EXTENSIONS:
             raise HTTPException(status_code=422, detail=f"Unsupported audio format: {ext}")
+        if file_params.file_size <= 0:
+            raise HTTPException(status_code=422, detail="File size must be greater than zero.")
         if file_params.file_size > MAX_AUDIO_UPLOAD_SIZE:
             raise HTTPException(
                 status_code=413,
@@ -266,7 +268,11 @@ def request_discussion_audio_upload(
         object_key = make_object_key(f"discussions/{track_id}", 0, file_params.filename)
         uploads.append(
             PresignedUploadResponse(
-                upload_url=generate_upload_url(object_key, file_params.content_type),
+                upload_url=generate_upload_url(
+                    object_key,
+                    file_params.content_type,
+                    content_length=file_params.file_size,
+                ),
                 object_key=object_key,
                 upload_id=uuid.uuid4().hex,
                 expires_in=settings.R2_PRESIGNED_UPLOAD_EXPIRY,

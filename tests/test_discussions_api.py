@@ -100,11 +100,17 @@ def test_mastering_discussion_audio_uses_protected_api_url_and_supports_token_do
 
 def test_request_discussion_audio_upload_returns_presigned_uploads(client, factory, auth_headers, monkeypatch):
     monkeypatch.setattr("app.routers.discussions.settings.R2_ENABLED", True)
+    captured_lengths: list[int | None] = []
+
+    def fake_upload_url(key, content_type, content_length=None):
+        captured_lengths.append(content_length)
+        return f"https://upload.example.com/{key}?type={content_type}"
+
     monkeypatch.setitem(
         sys.modules,
         "app.services.r2",
         SimpleNamespace(
-            generate_upload_url=lambda key, content_type: f"https://upload.example.com/{key}?type={content_type}",
+            generate_upload_url=fake_upload_url,
             make_object_key=lambda prefix, record_id, filename: f"{prefix}/{record_id}/{filename}",
         ),
     )
@@ -124,6 +130,7 @@ def test_request_discussion_audio_upload_returns_presigned_uploads(client, facto
     body = response.json()
     assert body["uploads"][0]["object_key"] == f"discussions/{track.id}/0/reference.wav"
     assert body["uploads"][0]["upload_url"].startswith("https://upload.example.com/discussions/")
+    assert captured_lengths == [128]
 
 
 def test_create_mastering_discussion_accepts_r2_audio_and_resolve_json(client, db_session, factory, auth_headers, monkeypatch):
@@ -133,6 +140,8 @@ def test_create_mastering_discussion_accepts_r2_audio_and_resolve_json(client, d
         "app.services.r2",
         SimpleNamespace(
             object_exists=lambda key: True,
+            get_object_size=lambda key: 128,
+            delete_object=lambda key: None,
             download_to_temp=lambda key: __import__("pathlib").Path(factory._audio_file(stem="discussion-r2", ext=".wav")),
             generate_download_url=lambda key: f"https://download.example.com/{key}?signed=test",
         ),

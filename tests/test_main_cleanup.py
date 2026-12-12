@@ -8,6 +8,8 @@ from app.models.admin_audit_log import AdminAuditLog
 from app.models.album import Album
 from app.models.circle import Circle
 from app.models.invitation import Invitation
+from app.models.issue import IssuePhase
+from app.models.notification import Notification
 from app.models.track import RejectionMode, Track, TrackStatus
 from app.models.track_source_version import TrackSourceVersion
 from app.services import cleanup as cleanup_service
@@ -213,6 +215,61 @@ def test_run_archived_album_cleanup_deletes_expired_albums_and_cleans_files(
     assert cleanup_calls == [([Path(f"album-{expired_album_id}.zip")], [f"r2/album-{expired_album_id}"])]
 
 
+def test_run_archived_track_cleanup_preserves_audit_logs_and_nullifies_fk(
+    db_session,
+    session_factory,
+    factory,
+    monkeypatch,
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(username="mastering-audit")
+    submitter = factory.user(username="submitter-audit")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter])
+
+    expired_track = factory.track(album=album, submitter=submitter)
+    expired_track.archived_at = datetime.now(timezone.utc) - timedelta(days=30)
+    source_version = expired_track.source_versions[-1]
+    factory.issue(
+        track=expired_track,
+        author=producer,
+        phase=IssuePhase.PEER,
+        source_version_id=source_version.id,
+    )
+    notif = factory.notification(user=submitter, related_track_id=expired_track.id)
+    audit_log = AdminAuditLog(
+        actor_user_id=producer.id,
+        action="track_archived",
+        entity_type="track",
+        entity_id=expired_track.id,
+        album_id=album.id,
+        track_id=expired_track.id,
+    )
+    db_session.add(audit_log)
+    db_session.commit()
+    expired_track_id = expired_track.id
+    audit_log_id = audit_log.id
+    notif_id = notif.id
+
+    cleanup_calls: list[tuple[list[Path], list[str]]] = []
+    monkeypatch.setattr(maintenance_module, "SessionLocal", session_factory)
+    monkeypatch.setattr(cleanup_service, "collect_track_files", lambda track: ([], []))
+    monkeypatch.setattr(cleanup_service, "cleanup_files", lambda local_paths, r2_keys: cleanup_calls.append((local_paths, r2_keys)))
+
+    deleted = maintenance_module._run_archived_track_cleanup()
+
+    db_session.expire_all()
+    assert deleted == 1
+    assert db_session.get(Track, expired_track_id) is None
+    kept_audit = db_session.get(AdminAuditLog, audit_log_id)
+    assert kept_audit is not None
+    assert kept_audit.track_id is None
+    assert kept_audit.album_id == album.id
+    assert kept_audit.entity_id == expired_track_id
+    kept_notif = db_session.get(Notification, notif_id)
+    assert kept_notif is not None
+    assert kept_notif.related_track_id is None
+
+
 def test_run_archived_album_cleanup_deletes_album_with_invitation_and_audit_logs(
     db_session,
     session_factory,
@@ -229,19 +286,45 @@ def test_run_archived_album_cleanup_deletes_album_with_invitation_and_audit_logs
         title="Expired With FK Rows",
     )
     expired_album.archived_at = datetime.now(timezone.utc) - timedelta(days=30)
+    album_track = factory.track(album=expired_album, submitter=member)
+    factory.issue(
+        track=album_track,
+        author=producer,
+        phase=IssuePhase.PEER,
+        source_version_id=album_track.source_versions[-1].id,
+    )
     invitation = factory.invitation(album=expired_album, user=member, invited_by=producer)
-    audit_log = AdminAuditLog(
+    album_audit = AdminAuditLog(
         actor_user_id=producer.id,
         action="archive_album",
         entity_type="album",
         entity_id=expired_album.id,
         album_id=expired_album.id,
     )
-    db_session.add(audit_log)
+    track_audit_with_album = AdminAuditLog(
+        actor_user_id=producer.id,
+        action="track_archived",
+        entity_type="track",
+        entity_id=album_track.id,
+        album_id=expired_album.id,
+        track_id=album_track.id,
+    )
+    track_audit_track_only = AdminAuditLog(
+        actor_user_id=producer.id,
+        action="track_force_status",
+        entity_type="track",
+        entity_id=album_track.id,
+        album_id=None,
+        track_id=album_track.id,
+    )
+    db_session.add_all([album_audit, track_audit_with_album, track_audit_track_only])
     db_session.commit()
     expired_album_id = expired_album.id
+    album_track_id = album_track.id
     invitation_id = invitation.id
-    audit_log_id = audit_log.id
+    album_audit_id = album_audit.id
+    track_audit_with_album_id = track_audit_with_album.id
+    track_audit_track_only_id = track_audit_track_only.id
 
     cleanup_calls: list[tuple[list[Path], list[str]]] = []
     monkeypatch.setattr(maintenance_module, "SessionLocal", session_factory)
@@ -253,5 +336,22 @@ def test_run_archived_album_cleanup_deletes_album_with_invitation_and_audit_logs
     db_session.expire_all()
     assert deleted == 1
     assert db_session.get(Album, expired_album_id) is None
+    assert db_session.get(Track, album_track_id) is None
     assert db_session.get(Invitation, invitation_id) is None
-    assert db_session.get(AdminAuditLog, audit_log_id) is None
+
+    kept_album_audit = db_session.get(AdminAuditLog, album_audit_id)
+    assert kept_album_audit is not None
+    assert kept_album_audit.album_id is None
+    assert kept_album_audit.entity_id == expired_album_id
+
+    kept_track_audit_1 = db_session.get(AdminAuditLog, track_audit_with_album_id)
+    assert kept_track_audit_1 is not None
+    assert kept_track_audit_1.album_id is None
+    assert kept_track_audit_1.track_id is None
+    assert kept_track_audit_1.entity_id == album_track_id
+
+    kept_track_audit_2 = db_session.get(AdminAuditLog, track_audit_track_only_id)
+    assert kept_track_audit_2 is not None
+    assert kept_track_audit_2.album_id is None
+    assert kept_track_audit_2.track_id is None
+    assert kept_track_audit_2.entity_id == album_track_id

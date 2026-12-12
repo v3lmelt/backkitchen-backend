@@ -33,9 +33,18 @@ git merge --ff-only "$target"
 .venv/bin/python -m pip install --quiet -r requirements.txt
 
 # SQLite's backup API gives a consistent snapshot while the existing API runs.
-# Keep the current service available if preparation or migration fails.
+# Dry-run Alembic migrations against a temporary copy so the live DB is never
+# migrated under the running pre-v2 process; app startup runs the real upgrade
+# cleanly after systemd stops the old process during restart.
+dry_run_db=""
+cleanup_dry_run() {
+    if [[ -n "${dry_run_db:-}" ]]; then
+        rm -f "$dry_run_db" "${dry_run_db}-wal" "${dry_run_db}-shm" "${dry_run_db}-journal"
+    fi
+}
+trap cleanup_dry_run EXIT
 trap 'echo "Deployment failed at line $LINENO. Inspect journalctl -u webhook -u backkitchen; database backups are in /opt/backkitchen/backups/automatic." >&2' ERR
-.venv/bin/python - <<'PY'
+backup_path=$(.venv/bin/python - <<'PY'
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,9 +62,16 @@ directory.mkdir(exist_ok=True)
 backup = directory / ('before-deploy-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '.db')
 with sqlite3.connect(database) as source, sqlite3.connect(backup) as destination:
     source.backup(destination)
-print('Database backup:', backup)
+print(backup)
 PY
-.venv/bin/python -m alembic upgrade head
+)
+echo "Database backup: $backup_path"
+[[ -f "$backup_path" ]] || { echo 'Expected database backup file to exist.' >&2; exit 1; }
+dry_run_db=$(mktemp /opt/backkitchen/backups/automatic/dry-run-migration-XXXXXX)
+cp "$backup_path" "$dry_run_db"
+AUDIO_MGMT_DATABASE_URL="sqlite:///$dry_run_db" .venv/bin/python -m alembic upgrade head
+cleanup_dry_run
+dry_run_db=""
 sudo -n /usr/bin/systemctl restart backkitchen
 healthy=false
 for attempt in $(seq 1 60); do

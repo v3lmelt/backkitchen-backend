@@ -1,7 +1,8 @@
 import asyncio
-import io
 import json
 import logging
+import re
+import secrets
 import tempfile
 import time
 import uuid
@@ -9,25 +10,28 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Lock
 from typing import AsyncGenerator
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import func as sqlfunc, func, or_, select
+from sqlalchemy import func as sqlfunc, func, or_, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, selectinload
 
 from app.admin_permissions import has_admin_role
 from app.circle_permissions import album_viewer_circle_role, is_album_manager, is_circle_bound_album_manager, is_circle_manager, require_album_manager
 from app.config import MAX_ALBUM_COVER_UPLOAD_SIZE, settings
 from app.database import get_db
-from app.models.album import ALBUM_ARCHIVE_RETENTION_DAYS, Album
+from app.models.album import ALBUM_ARCHIVE_RETENTION_DAYS, Album, AlbumInviteCode
 from app.models.album_member import AlbumMember
 from app.models.circle import Circle, CircleMember
+from app.models.invitation import Invitation, InvitationStatus
 from app.models.issue import Issue, IssueStatus
 from app.models.notification import Notification
 from app.models.stage_assignment import StageAssignment, StageAssignmentStatus
@@ -42,6 +46,9 @@ from app.schemas.schemas import (
     AlbumCircleSyncResponse,
     AlbumCreate,
     AlbumDeadlineUpdate,
+    AlbumInviteCodeCreate,
+    AlbumInviteCodePreviewRead,
+    AlbumInviteCodeRead,
     AlbumMetadataUpdate,
     AlbumRead,
     AlbumStats,
@@ -50,6 +57,8 @@ from app.schemas.schemas import (
     BlockerRemindRequest,
     BlockerRemindResponse,
     BlockerTrackItem,
+    JoinAlbumRequest,
+    JoinAlbumResponse,
     TrackOrderUpdate,
     TrackRead,
     UserRead,
@@ -77,18 +86,29 @@ from app.schemas.audio_analysis import AudioSpecs
 from app.track_permissions import ensure_album_manager, ensure_album_visibility, is_mastering_participant, issue_visible_to_user, peer_identity_anonymize_user_ids_for_viewer
 from app.track_serializers import IssueEventAudience, annotate_workflow_step_metadata, build_event_read, build_track_read, issue_event_visible_to_audience
 from app.workflow_engine import (
+    REVIEW_FORWARD_DECISIONS,
     get_current_step,
+    get_steps,
     migrate_tracks_on_workflow_change,
     parse_workflow_config,
     target_is_mastering_related,
 )
 from app.workflow_defaults import DEFAULT_WORKFLOW_CONFIG
-from app.workflow_user_scope import circle_workflow_user_ids, validate_circle_workflow_user_scope
+from app.workflow_user_scope import album_reviewer_scope_user_ids, validate_circle_workflow_user_scope
 
 router = APIRouter(prefix="/api/albums", tags=["albums"])
 
 
 BLOCKER_REMIND_COOLDOWN_SECONDS = 6 * 3600
+
+
+def _parse_member_role_user_id(role_spec: str | None) -> int | None:
+    if not role_spec or not role_spec.startswith("member:"):
+        return None
+    try:
+        return int(role_spec.split(":", 1)[1])
+    except (ValueError, IndexError):
+        return None
 
 
 def _compute_producer_blockers(
@@ -144,11 +164,20 @@ def _compute_producer_blockers(
             needed_user_ids.add(a.producer_id)
         if a.mastering_engineer_id:
             needed_user_ids.add(a.mastering_engineer_id)
+    for cfg in config_by_album.values():
+        for wf_step in get_steps(cfg):
+            if wf_step.assignee_user_id is not None:
+                needed_user_ids.add(wf_step.assignee_user_id)
+            member_uid = _parse_member_role_user_id(wf_step.assignee_role)
+            if member_uid is not None:
+                needed_user_ids.add(member_uid)
     for t in tracks:
         if t.submitter_id:
             needed_user_ids.add(t.submitter_id)
         if t.proxy_uploader_id:
             needed_user_ids.add(t.proxy_uploader_id)
+        if t.peer_reviewer_id:
+            needed_user_ids.add(t.peer_reviewer_id)
         for cl in t.composer_links:
             needed_user_ids.add(cl.user_id)
         for sa in t.stage_assignments:
@@ -209,15 +238,13 @@ def _compute_producer_blockers(
 
     def _add_composer_blockers(track: Track, item: BlockerTrackItem) -> None:
         platform_ids = [cl.user_id for cl in track.composer_links]
-        if not platform_ids and track.submitter_id:
-            platform_ids = [track.submitter_id]
         if platform_ids:
             for uid in platform_ids:
                 _add_user_blocker(uid, item)
             return
-        ext_names = [ec.name for ec in track.external_composer_links if ec.name]
-        if not ext_names and track.external_submitter_name:
-            ext_names = [track.external_submitter_name]
+        ext_names = [ec.name.strip() for ec in track.external_composer_links if ec.name and ec.name.strip()]
+        if not ext_names and track.external_submitter_name and track.external_submitter_name.strip():
+            ext_names = [track.external_submitter_name.strip()]
         if ext_names:
             for name in ext_names:
                 _add_blocker(
@@ -229,7 +256,7 @@ def _compute_producer_blockers(
                     item=item,
                 )
             return
-        _add_user_blocker(track.proxy_uploader_id, item)
+        _add_user_blocker(track.submitter_id or track.proxy_uploader_id, item)
 
     for track in tracks:
         album = album_by_id[track.album_id]
@@ -250,7 +277,37 @@ def _compute_producer_blockers(
                 updated_at=track.updated_at,
             )
 
+        def _add_step_assignee_blockers(reason_key: str) -> None:
+            item = _make_item(reason_key)
+            if step.assignee_user_id is not None:
+                _add_user_blocker(step.assignee_user_id, item)
+                return
+            role = step.assignee_role
+            if role == "submitter":
+                _add_composer_blockers(track, item)
+            elif role == "producer":
+                _add_user_blocker(album.producer_id, item)
+            elif role == "mastering_engineer":
+                _add_user_blocker(album.mastering_engineer_id, item)
+            elif role == "peer_reviewer":
+                _add_user_blocker(track.peer_reviewer_id, item)
+            elif role and role.startswith("member:"):
+                _add_user_blocker(_parse_member_role_user_id(role), item)
+            elif step.type == "revision":
+                _add_composer_blockers(track, item)
+            elif step.type == "delivery":
+                _add_user_blocker(album.mastering_engineer_id, item)
+            else:
+                _add_user_blocker(album.producer_id, item)
+
         if step is None:
+            if track.status == TrackStatus.SOURCE_FOLLOWUP_PENDING.value:
+                stage_label = "Source Follow-up Pending"
+                item = _make_item("producer_action")
+                _add_user_blocker(album.producer_id, item)
+                if album.mastering_engineer_id is not None:
+                    _add_user_blocker(album.mastering_engineer_id, item)
+                continue
             _add_user_blocker(album.producer_id, _make_item("producer_action"))
             continue
 
@@ -280,26 +337,40 @@ def _compute_producer_blockers(
                     for sa in pending:
                         _add_user_blocker(sa.user_id, item)
                 else:
-                    _add_user_blocker(album.producer_id, _make_item("producer_action"))
+                    revision_voters = (
+                        [
+                            sa
+                            for sa in active_assignments
+                            if sa.status == StageAssignmentStatus.COMPLETED
+                            and sa.decision is not None
+                            and sa.decision not in REVIEW_FORWARD_DECISIONS
+                        ]
+                        if getattr(step, "revision_decision_policy", None) == "first_revision_request"
+                        else []
+                    )
+                    if revision_voters:
+                        item = _make_item("peer_review")
+                        for sa in revision_voters:
+                            _add_user_blocker(sa.user_id, item)
+                    else:
+                        _add_user_blocker(album.producer_id, _make_item("producer_action"))
             continue
 
         if step.type == "revision":
-            if step.assignee_user_id is not None:
-                _add_user_blocker(step.assignee_user_id, _make_item("revision"))
-            elif step.assignee_role == "mastering_engineer":
-                _add_user_blocker(album.mastering_engineer_id, _make_item("mastering"))
-            else:
-                _add_composer_blockers(track, _make_item("revision"))
+            reason_key = (
+                "mastering"
+                if step.assignee_user_id is None and step.assignee_role == "mastering_engineer"
+                else "revision"
+            )
+            _add_step_assignee_blockers(reason_key)
             continue
 
         if step.type == "delivery":
-            assignee_id = step.assignee_user_id or album.mastering_engineer_id
-            _add_user_blocker(assignee_id, _make_item("mastering"))
+            _add_step_assignee_blockers("mastering")
             continue
 
         # Default approval step (intake, producer_gate, custom approval)
-        assignee_id = step.assignee_user_id or album.producer_id
-        _add_user_blocker(assignee_id, _make_item("producer_action"))
+        _add_step_assignee_blockers("producer_action")
 
     platform_user_ids = [
         entry["user_id"]
@@ -411,6 +482,287 @@ def remind_blocker_person(
     )
 
 
+def _generate_unique_album_invite_code(db: Session) -> str:
+    for _ in range(10):
+        candidate = secrets.token_urlsafe(10)[:12]
+        exists = db.scalar(
+            select(AlbumInviteCode.id).where(AlbumInviteCode.code == candidate)
+        )
+        if exists is None:
+            return candidate
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Failed to generate a unique invite code.",
+    )
+
+
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+@router.get("/invite-preview/{code}", response_model=AlbumInviteCodePreviewRead)
+def preview_album_invite_code(
+    code: str,
+    db: Session = Depends(get_db),
+) -> AlbumInviteCodePreviewRead:
+    invite = db.scalar(
+        select(AlbumInviteCode).where(AlbumInviteCode.code == code.strip())
+    )
+    if invite is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invite link not found.",
+        )
+
+    album = db.get(Album, invite.album_id)
+    if album is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Album not found.",
+        )
+
+    if not invite.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="This invite link has been revoked.",
+        )
+
+    now = datetime.now(timezone.utc)
+    if now > _normalize_utc(invite.expires_at):
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="This invite link has expired.",
+        )
+
+    if album.archived_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="This album has been archived.",
+        )
+
+    circle = (
+        album.circle or db.get(Circle, album.circle_id)
+        if album.circle_id is not None
+        else None
+    )
+    circle_name = circle.name if circle is not None else album.circle_name
+
+    return AlbumInviteCodePreviewRead(
+        code=invite.code,
+        album_id=album.id,
+        album_title=album.title,
+        album_cover_color=album.cover_color,
+        album_cover_image=album.cover_image,
+        album_description=album.description,
+        circle_id=album.circle_id,
+        circle_name=circle_name,
+        role=invite.role,
+        join_circle=bool(invite.join_circle and album.circle_id is not None),
+        has_mastering_engineer=album.mastering_engineer_id is not None,
+        expires_at=invite.expires_at,
+        member_count=len(album.members),
+    )
+
+
+@router.post("/join", response_model=JoinAlbumResponse, status_code=status.HTTP_200_OK)
+def join_album_by_code(
+    data: JoinAlbumRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> JoinAlbumResponse:
+    invite = db.scalar(
+        select(AlbumInviteCode).where(AlbumInviteCode.code == data.code.strip())
+    )
+    if invite is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid invite code.",
+        )
+
+    if not invite.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="This invite link has been revoked.",
+        )
+
+    now = datetime.now(timezone.utc)
+    if now > _normalize_utc(invite.expires_at):
+        invite.is_active = False
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="This invite link has expired.",
+        )
+
+    album = db.get(Album, invite.album_id)
+    if album is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Album not found.",
+        )
+
+    if album.archived_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="This album has been archived.",
+        )
+
+    album_member_res = db.execute(
+        sqlite_insert(AlbumMember)
+        .values(album_id=album.id, user_id=current_user.id)
+        .on_conflict_do_nothing(index_elements=["album_id", "user_id"])
+    )
+    already_album_member = album_member_res.rowcount == 0
+
+    pending_invitations = db.scalars(
+        select(Invitation).where(
+            Invitation.album_id == album.id,
+            Invitation.user_id == current_user.id,
+            Invitation.status == InvitationStatus.PENDING.value,
+        )
+    ).all()
+    for pending_inv in pending_invitations:
+        pending_inv.status = InvitationStatus.ACCEPTED.value
+
+    assigned_mastering_engineer = False
+    mastering_slot_occupied = False
+    if invite.role == "mastering_engineer":
+        res = db.execute(
+            update(Album)
+            .where(Album.id == album.id, Album.mastering_engineer_id.is_(None))
+            .values(mastering_engineer_id=current_user.id),
+            execution_options={"synchronize_session": False},
+        )
+        if res.rowcount == 1:
+            assigned_mastering_engineer = True
+            db.expire(album, ["mastering_engineer_id"])
+        else:
+            current_me_id = db.scalar(
+                select(Album.mastering_engineer_id).where(Album.id == album.id)
+            )
+            if current_me_id is not None and current_me_id != current_user.id:
+                mastering_slot_occupied = True
+
+    joined_circle = False
+    if invite.join_circle and album.circle_id is not None:
+        circle = db.get(Circle, album.circle_id)
+        if circle is not None and circle.created_by != current_user.id:
+            circle_role = (
+                "mastering_engineer"
+                if invite.role == "mastering_engineer"
+                else "member"
+            )
+            circle_member_res = db.execute(
+                sqlite_insert(CircleMember)
+                .values(
+                    circle_id=album.circle_id,
+                    user_id=current_user.id,
+                    role=circle_role,
+                )
+                .on_conflict_do_nothing(index_elements=["circle_id", "user_id"])
+            )
+            joined_circle = circle_member_res.rowcount == 1
+
+    db.commit()
+
+    return JoinAlbumResponse(
+        album_id=album.id,
+        album_title=album.title,
+        joined_album=True,
+        already_album_member=already_album_member,
+        assigned_mastering_engineer=assigned_mastering_engineer,
+        mastering_slot_occupied=mastering_slot_occupied,
+        joined_circle=joined_circle,
+        circle_id=album.circle_id if joined_circle else None,
+    )
+
+
+@router.post(
+    "/{album_id}/invite-codes",
+    response_model=AlbumInviteCodeRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_album_invite_code(
+    album_id: int,
+    data: AlbumInviteCodeCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> AlbumInviteCode:
+    album = ensure_album_manager(album_id, current_user, db)
+    if album.archived_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot create invite codes for an archived album.",
+        )
+
+    if data.join_circle:
+        if album.circle_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This album is not linked to a circle.",
+            )
+        circle = album.circle or db.get(Circle, album.circle_id)
+        if circle is None or not is_circle_manager(circle, current_user, db):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only a circle manager can create invite codes that also grant circle membership.",
+            )
+
+    code = _generate_unique_album_invite_code(db)
+    expires_at = datetime.now(timezone.utc) + timedelta(days=data.expires_in_days)
+    invite = AlbumInviteCode(
+        album_id=album.id,
+        code=code,
+        role=data.role,
+        join_circle=data.join_circle,
+        created_by=current_user.id,
+        expires_at=expires_at,
+        is_active=True,
+    )
+    db.add(invite)
+    db.commit()
+    db.refresh(invite)
+    return invite
+
+
+@router.get("/{album_id}/invite-codes", response_model=list[AlbumInviteCodeRead])
+def list_album_invite_codes(
+    album_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> list[AlbumInviteCode]:
+    ensure_album_manager(album_id, current_user, db)
+    codes = db.scalars(
+        select(AlbumInviteCode)
+        .where(AlbumInviteCode.album_id == album_id)
+        .order_by(AlbumInviteCode.created_at.desc(), AlbumInviteCode.id.desc())
+    ).all()
+    return list(codes)
+
+
+@router.delete(
+    "/{album_id}/invite-codes/{code_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def revoke_album_invite_code(
+    album_id: int,
+    code_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> None:
+    ensure_album_manager(album_id, current_user, db)
+    invite = db.get(AlbumInviteCode, code_id)
+    if invite is None or invite.album_id != album_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invite code not found.",
+        )
+    invite.is_active = False
+    db.commit()
+
+
 @router.get("/{album_id}/composer-candidates", response_model=list[ComposerAccountRead])
 def list_composer_candidates(
     album_id: int,
@@ -426,7 +778,7 @@ def list_composer_candidates(
     query = q.strip()
     statement = select(User).where(User.deleted_at.is_(None), User.suspended_at.is_(None))
     if album.circle_id is not None:
-        user_ids = circle_workflow_user_ids(db, album.circle_id)
+        user_ids = album_reviewer_scope_user_ids(db, album)
         if not user_ids:
             return []
         statement = statement.where(User.id.in_(user_ids))
@@ -558,17 +910,8 @@ def _validate_album_team_payload(
     desired_member_ids.add(current_user.id)
 
     if album.circle_id is not None:
-        circle_member_ids = set(
-            db.scalars(
-                select(CircleMember.user_id).where(CircleMember.circle_id == album.circle_id)
-            ).all()
-        )
-        circle_owner_id = album.circle.created_by if album.circle else db.scalar(
-            select(Circle.created_by).where(Circle.id == album.circle_id)
-        )
-        if circle_owner_id is not None:
-            circle_member_ids.add(circle_owner_id)
-        invalid_ids = desired_member_ids - circle_member_ids
+        allowed_member_ids = album_reviewer_scope_user_ids(db, album)
+        invalid_ids = desired_member_ids - allowed_member_ids
         if invalid_ids:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -576,7 +919,7 @@ def _validate_album_team_payload(
             )
         if (
             payload.mastering_engineer_id is not None
-            and payload.mastering_engineer_id not in circle_member_ids
+            and payload.mastering_engineer_id not in allowed_member_ids
         ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1164,15 +1507,20 @@ def sync_circle_members_to_album(
 
     existing_member_ids = {m.user_id for m in album.members}
     missing_ids = sorted(circle_member_ids - existing_member_ids)
-    for uid in missing_ids:
-        db.add(AlbumMember(album_id=album.id, user_id=uid))
-
+    added_count = 0
     if missing_ids:
+        res = db.execute(
+            sqlite_insert(AlbumMember)
+            .values([{"album_id": album.id, "user_id": uid} for uid in missing_ids])
+            .on_conflict_do_nothing(index_elements=["album_id", "user_id"])
+        )
+        added_count = res.rowcount if res.rowcount is not None and res.rowcount >= 0 else 0
         db.commit()
+        db.expire(album, ["members"])
         db.refresh(album)
 
     return AlbumCircleSyncResponse(
-        added_count=len(missing_ids),
+        added_count=added_count,
         total_member_count=len(album.members),
         album=_read_album_with_summary(album, db, current_user),
     )
@@ -1493,7 +1841,7 @@ def update_workflow_config(
 
     old_config = parse_workflow_config(album)
     new_config = payload.model_dump()
-    validate_circle_workflow_user_scope(new_config, db, album.circle_id)
+    validate_circle_workflow_user_scope(new_config, db, album.circle_id, album=album)
 
     album.workflow_config = json.dumps(new_config, ensure_ascii=False)
     migrations = migrate_tracks_on_workflow_change(db, album, old_config, new_config, background_tasks)
@@ -1553,6 +1901,29 @@ def _resolve_delivery_file(delivery, upload_dir: Path) -> tuple[Path, bool]:
 
 def _sse_event(data: dict) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _build_export_content_disposition(
+    album_title: str,
+    album_id: int,
+    filename_suffix: str,
+) -> str:
+    """Build an RFC 5987 Content-Disposition header safe for CJK and special chars."""
+    cleaned = re.sub(r'[\x00-\x1f\x7f";/\\]+', "", album_title or "")
+    utf8_name = re.sub(r"\s+", " ", cleaned).strip()
+    if not utf8_name or utf8_name in {".", ".."}:
+        utf8_name = f"album_{album_id}"
+
+    ascii_cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", utf8_name).strip("._-")
+    ascii_name = ascii_cleaned or f"album_{album_id}"
+    safe_suffix = re.sub(r"[^A-Za-z0-9._-]+", "", filename_suffix or "")
+
+    ascii_filename = f"{ascii_name}{safe_suffix}.zip"
+    utf8_filename = f"{utf8_name}{safe_suffix}.zip"
+    return (
+        f'attachment; filename="{ascii_filename}"; '
+        f"filename*=UTF-8''{quote(utf8_filename, safe='')}"
+    )
 
 
 @router.get("/{album_id}/export/stream")
@@ -1696,6 +2067,7 @@ async def export_album_stream(
                 if is_temp_src:
                     # Already a temp copy (R2) – embed in-place
                     work_path = src_path
+                    temp_files.append(work_path)
                 else:
                     # Local original – copy to temp to avoid mutating the source
                     import shutil
@@ -1741,20 +2113,31 @@ async def export_album_stream(
             yield _sse_event({"type": "zipping", "total": total_tracks})
 
             def _build_zip() -> str:
-                buf = io.BytesIO()
-                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                    for zip_name, local_path, _ in zip_entries:
-                        zf.write(str(local_path), zip_name)
-                    manifest = json.dumps(
-                        {"album": album_title, "tracks": manifest_entries},
-                        indent=2, ensure_ascii=False,
-                    )
-                    zf.writestr("manifest.json", manifest)
-
                 download_id = uuid.uuid4().hex
-                safe_album = album_title.replace(" ", "_").replace("/", "_").replace("\\", "_")
-                tmp_path = Path(tempfile.gettempdir()) / f"export_{download_id}_{safe_album}.zip"
-                tmp_path.write_bytes(buf.getvalue())
+                tmp_path = Path(tempfile.gettempdir()) / f"export_{download_id}.zip"
+                try:
+                    with zipfile.ZipFile(
+                        tmp_path,
+                        "w",
+                        compression=zipfile.ZIP_STORED,
+                        allowZip64=True,
+                    ) as zf:
+                        for zip_name, local_path, _ in zip_entries:
+                            zf.write(str(local_path), zip_name)
+                        manifest = json.dumps(
+                            {"album": album_title, "tracks": manifest_entries},
+                            indent=2,
+                            ensure_ascii=False,
+                        )
+                        zf.writestr(
+                            "manifest.json",
+                            manifest,
+                            compress_type=zipfile.ZIP_DEFLATED,
+                        )
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+
                 artifact = ExportArtifact(
                     album_id=album_id,
                     file_path=str(tmp_path),
@@ -1948,21 +2331,31 @@ async def export_album_sources_stream(
             yield _sse_event({"type": "zipping", "total": total_tracks})
 
             def _build_zip() -> str:
-                buf = io.BytesIO()
-                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-                    for zip_name, local_path, _ in zip_entries:
-                        zf.write(str(local_path), zip_name)
-                    manifest = json.dumps(
-                        {"album": album_title, "kind": "sources", "tracks": manifest_entries},
-                        indent=2,
-                        ensure_ascii=False,
-                    )
-                    zf.writestr("manifest.json", manifest)
-
                 download_id = uuid.uuid4().hex
-                safe_album = album_title.replace(" ", "_").replace("/", "_").replace("\\", "_")
-                tmp_path = Path(tempfile.gettempdir()) / f"export_sources_{download_id}_{safe_album}.zip"
-                tmp_path.write_bytes(buf.getvalue())
+                tmp_path = Path(tempfile.gettempdir()) / f"export_{download_id}.zip"
+                try:
+                    with zipfile.ZipFile(
+                        tmp_path,
+                        "w",
+                        compression=zipfile.ZIP_STORED,
+                        allowZip64=True,
+                    ) as zf:
+                        for zip_name, local_path, _ in zip_entries:
+                            zf.write(str(local_path), zip_name)
+                        manifest = json.dumps(
+                            {"album": album_title, "kind": "sources", "tracks": manifest_entries},
+                            indent=2,
+                            ensure_ascii=False,
+                        )
+                        zf.writestr(
+                            "manifest.json",
+                            manifest,
+                            compress_type=zipfile.ZIP_DEFLATED,
+                        )
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+
                 artifact = ExportArtifact(
                     album_id=album_id,
                     file_path=str(tmp_path),
@@ -2035,21 +2428,27 @@ async def export_album_download(
 
         _export_temp_store.pop(download_id, None)
 
-    safe_title = album.title.replace(" ", "_").replace("/", "_").replace("\\", "_")
+    try:
+        content_disposition = _build_export_content_disposition(
+            album.title, album_id, filename_suffix
+        )
 
-    async def _stream_and_cleanup():
-        try:
-            with open(file_path, "rb") as f:
-                while chunk := f.read(64 * 1024):
-                    yield chunk
-        finally:
-            Path(file_path).unlink(missing_ok=True)
+        async def _stream_and_cleanup():
+            try:
+                with open(file_path, "rb") as f:
+                    while chunk := f.read(64 * 1024):
+                        yield chunk
+            finally:
+                Path(file_path).unlink(missing_ok=True)
 
-    return StreamingResponse(
-        _stream_and_cleanup(),
-        media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{safe_title}{filename_suffix}.zip"'},
-    )
+        return StreamingResponse(
+            _stream_and_cleanup(),
+            media_type="application/zip",
+            headers={"Content-Disposition": content_disposition},
+        )
+    except Exception:
+        Path(file_path).unlink(missing_ok=True)
+        raise
 
 
 @router.post("/{album_id}/archive", response_model=AlbumRead)

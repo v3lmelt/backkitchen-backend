@@ -285,3 +285,98 @@ def test_flexible_roster_notifies_only_members_added_or_removed(client, auth_hea
     removed = db_session.scalars(select(Notification).where(Notification.type == "reviewer_reassigned")).all()
     assert [n.user_id for n in removed] == [reviewers[0].id]
     assert db_session.scalar(select(Track.status).where(Track.id == track.id)) == "peer_review"
+
+
+def test_revoking_pending_circle_member_settles_flexible_review_without_deadlock(
+    client, auth_headers, review_case, db_session
+):
+    producer, author, reviewers, album, track, _ = review_case
+    circle = Circle(name="Flexible Circle", created_by=producer.id)
+    db_session.add(circle)
+    db_session.flush()
+    db_session.add_all([
+        CircleMember(circle_id=circle.id, user_id=producer.id, role="owner"),
+        CircleMember(circle_id=circle.id, user_id=author.id, role="member"),
+        CircleMember(circle_id=circle.id, user_id=reviewers[0].id, role="member"),
+        CircleMember(circle_id=circle.id, user_id=reviewers[1].id, role="member"),
+    ])
+    album.circle_id = circle.id
+    db_session.commit()
+
+    assert manage(client, auth_headers, producer, track, [reviewers[0].id, reviewers[1].id]).status_code == 200
+    assert submit(client, auth_headers, track, reviewers[0], "pass").status_code == 200
+    db_session.refresh(track)
+    assert track.status == "peer_review"
+
+    revoke = client.delete(
+        f"/api/circles/{circle.id}/members/{reviewers[1].id}",
+        headers=auth_headers(producer),
+    )
+    assert revoke.status_code == 204, revoke.text
+
+    db_session.expire_all()
+    db_session.refresh(track)
+    assert track.status == "producer_gate"
+    revoked_assignment = db_session.scalars(
+        select(StageAssignment).where(
+            StageAssignment.track_id == track.id,
+            StageAssignment.stage_id == "peer_review",
+            StageAssignment.user_id == reviewers[1].id,
+        )
+    ).one()
+    assert revoked_assignment.status == "cancelled"
+    assert revoked_assignment.cancellation_reason == "circle_membership_revoked"
+
+
+def test_reopen_completed_track_after_multi_round_flexible_review_never_crashes_or_resurrects_removed(
+    client, auth_headers, review_case, db_session
+):
+    producer, _, reviewers, album, track, _ = review_case
+    assert manage(client, auth_headers, producer, track, [u.id for u in reviewers]).status_code == 200
+
+    # Round 1: r0 votes needs_revision, r1 votes pass, r2 is removed -> settles to peer_revision.
+    assert submit(client, auth_headers, track, reviewers[0], "needs_revision").status_code == 200
+    assert submit(client, auth_headers, track, reviewers[1], "pass").status_code == 200
+    removed = manage(client, auth_headers, producer, track, [reviewers[0].id, reviewers[1].id])
+    assert removed.status_code == 200, removed.text
+    assert removed.json()["status"] == "peer_revision"
+
+    # Re-enter peer_review for round 2 (creates flexible_new_round cancelled rows + new pending rows).
+    db_session.refresh(track)
+    track.status = "peer_review"
+    prepare_review_assignments_for_stage_entry(db_session, album, track, "peer_review", BackgroundTasks(), producer)
+    db_session.commit()
+
+    # Round 2: both r0 and r1 pass -> moves to producer_gate, then mark completed.
+    assert submit(client, auth_headers, track, reviewers[0], "pass").status_code == 200
+    passed = submit(client, auth_headers, track, reviewers[1], "pass")
+    assert passed.status_code == 200, passed.text
+    assert passed.json()["status"] == "producer_gate"
+
+    db_session.refresh(track)
+    track.status = "completed"
+    db_session.commit()
+
+    # Reopen to intake (making peer_review a downstream stage with duplicate historical rows).
+    reopen = client.post(
+        f"/api/tracks/{track.id}/reopen",
+        headers=auth_headers(producer),
+        json={"target_stage_id": "intake"},
+    )
+    assert reopen.status_code == 200, reopen.text
+    assert reopen.json()["status"] == "intake"
+
+    db_session.expire_all()
+    all_rows = db_session.scalars(
+        select(StageAssignment).where(
+            StageAssignment.track_id == track.id,
+            StageAssignment.stage_id == "peer_review",
+        )
+    ).all()
+    pending = [r for r in all_rows if r.status == "pending"]
+    r2_rows = [r for r in all_rows if r.user_id == reviewers[2].id]
+    assert {r.user_id for r in pending} == {reviewers[0].id, reviewers[1].id}
+    assert len(pending) == 2
+    assert len(r2_rows) == 1
+    assert r2_rows[0].status == "cancelled"
+    assert r2_rows[0].cancellation_reason == "flexible_removed"

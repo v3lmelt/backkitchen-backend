@@ -1,4 +1,5 @@
 from datetime import date, datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -198,3 +199,54 @@ class BlockerRemindResponse(BaseModel):
     reminded: bool
     track_count: int
     last_reminded_at: datetime
+
+
+class AlbumInviteCodeCreate(BaseModel):
+    role: Literal["member", "mastering_engineer"] = "member"
+    expires_in_days: int = Field(default=7, ge=1, le=90)
+    join_circle: bool = False
+
+
+class AlbumInviteCodeRead(BaseModel):
+    id: int
+    album_id: int
+    code: str
+    role: str
+    join_circle: bool
+    expires_at: datetime
+    is_active: bool
+    created_at: datetime
+    created_by_user: UserRead
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AlbumInviteCodePreviewRead(BaseModel):
+    code: str
+    album_id: int
+    album_title: str
+    album_cover_color: str
+    album_cover_image: str | None = None
+    album_description: str | None = None
+    circle_id: int | None = None
+    circle_name: str | None = None
+    role: str
+    join_circle: bool = False
+    has_mastering_engineer: bool = False
+    expires_at: datetime
+    member_count: int = 0
+
+
+class JoinAlbumRequest(BaseModel):
+    code: str = Field(..., min_length=1, max_length=16)
+
+
+class JoinAlbumResponse(BaseModel):
+    album_id: int
+    album_title: str
+    joined_album: bool = True
+    already_album_member: bool = False
+    assigned_mastering_engineer: bool = False
+    mastering_slot_occupied: bool = False
+    joined_circle: bool = False
+    circle_id: int | None = None

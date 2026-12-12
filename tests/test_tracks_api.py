@@ -13,6 +13,7 @@ from app.models.discussion import TrackDiscussion, TrackDiscussionAudio
 from app.models.issue import IssuePhase, IssueStatus
 from app.models.issue_image import IssueImage
 from app.models.master_delivery import MasterDelivery
+from app.models.notification import Notification
 from app.models.source_followup_request import SourceFollowupRequest
 from app.models.stage_assignment import StageAssignment
 from app.models.track import RejectionMode, Track, TrackStatus
@@ -1134,6 +1135,69 @@ def test_final_review_reject_to_mastering_keeps_cycle_and_clears_approvals(
     ]
 
 
+def test_final_review_composer_requests_return_while_producer_rejects(
+    client,
+    db_session,
+    factory,
+    auth_headers,
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user()
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter])
+    track = factory.track(album=album, submitter=submitter, status="final_review", workflow_cycle=2)
+    factory.master_delivery(
+        track=track,
+        uploaded_by=mastering,
+        workflow_cycle=2,
+        delivery_number=1,
+    )
+
+    producer_track = client.get(f"/api/tracks/{track.id}", headers=auth_headers(producer)).json()["track"]
+    assert "approve_final" in producer_track["allowed_actions"]
+    assert "reject_to_mastering" in producer_track["allowed_actions"]
+    assert "request_return" not in producer_track["allowed_actions"]
+
+    composer_track = client.get(f"/api/tracks/{track.id}", headers=auth_headers(submitter)).json()["track"]
+    assert "approve_final" in composer_track["allowed_actions"]
+    assert "request_return" in composer_track["allowed_actions"]
+    assert "reject_to_mastering" not in composer_track["allowed_actions"]
+    assert not composer_track["workflow_transitions"]
+    assert composer_track["viewer_has_pending_work"] is True
+
+    forbidden = client.post(
+        f"/api/tracks/{track.id}/workflow/transition",
+        headers=auth_headers(submitter),
+        json={"decision": "reject_to_mastering"},
+    )
+    assert forbidden.status_code == 403
+
+    req_return = client.post(
+        f"/api/tracks/{track.id}/final-review/request-return",
+        headers=auth_headers(submitter),
+    )
+    assert req_return.status_code == 204
+    notifs = db_session.scalars(
+        select(Notification).where(
+            Notification.user_id == producer.id,
+            Notification.related_track_id == track.id,
+            Notification.type == "final_review_return_requested",
+        )
+    ).all()
+    assert len(notifs) == 1
+
+    approved = client.post(
+        f"/api/tracks/{track.id}/final-review/approve",
+        headers=auth_headers(submitter),
+    )
+    assert approved.status_code == 200
+    body = approved.json()
+    assert body["status"] == "final_review"
+    assert "approve_final" not in body["allowed_actions"]
+    assert "request_return" in body["allowed_actions"]
+    assert body["viewer_has_pending_work"] is False
+
+
 def test_track_playback_preference_defaults_to_zero_gain(client, factory, auth_headers):
     producer = factory.user(role="producer")
     mastering = factory.user(role="mastering_engineer")
@@ -1855,6 +1919,8 @@ def test_confirm_source_version_upload_resolves_selected_issues(client, db_sessi
         "app.services.r2",
         SimpleNamespace(
             object_exists=lambda key: True,
+            get_object_size=lambda key: 128,
+            delete_object=lambda key: None,
             download_to_temp=lambda key: Path(factory._audio_file(stem="r2-revision", ext=".wav")),
         ),
     )
@@ -2333,8 +2399,10 @@ def test_r2_proxy_track_upload_records_external_submitter(client, db_session, fa
         "app.services.r2",
         SimpleNamespace(
             make_object_key=lambda prefix, user_id, filename: f"{prefix}/{user_id}/{filename}",
-            generate_upload_url=lambda object_key, content_type: f"https://upload.example/{object_key}",
+            generate_upload_url=lambda object_key, content_type, content_length=None: f"https://upload.example/{object_key}",
             object_exists=lambda key: True,
+            get_object_size=lambda key: 16,
+            delete_object=lambda key: None,
             download_to_temp=lambda key: Path(factory._audio_file(stem="r2-proxy", ext=".wav")),
         ),
     )
@@ -2493,7 +2561,7 @@ def test_assign_reviewer_rejects_non_circle_member_for_circle_album(client, db_s
     producer = factory.user(role="producer")
     mastering = factory.user(role="mastering_engineer")
     submitter = factory.user(username="submitter")
-    outsider = factory.user(username="album_only_reviewer")
+    outsider = factory.user(username="outsider_reviewer")
 
     circle_response = client.post(
         "/api/circles",
@@ -2508,7 +2576,7 @@ def test_assign_reviewer_rejects_non_circle_member_for_circle_album(client, db_s
     album = factory.album(
         producer=producer,
         mastering_engineer=mastering,
-        members=[submitter, outsider],
+        members=[submitter],
     )
     album.circle_id = circle_id
     track = factory.track(album=album, submitter=submitter, status="peer_review")
@@ -2522,6 +2590,56 @@ def test_assign_reviewer_rejects_non_circle_member_for_circle_album(client, db_s
 
     assert response.status_code == 400
     assert "not members of this circle" in response.text
+
+
+def test_album_only_invited_member_can_submit_and_review_on_circle_album(client, db_session, factory, auth_headers):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    guest = factory.user(username="album_only_guest")
+
+    circle_response = client.post(
+        "/api/circles",
+        headers=auth_headers(producer),
+        json={"name": "Circle With Guest", "description": "desc"},
+    )
+    assert circle_response.status_code == 201
+    circle_id = circle_response.json()["id"]
+    db_session.add(CircleMember(circle_id=circle_id, user_id=submitter.id, role="member"))
+    db_session.commit()
+
+    album = factory.album(
+        producer=producer,
+        mastering_engineer=mastering,
+        members=[submitter, guest],
+    )
+    album.circle_id = circle_id
+    db_session.commit()
+
+    uploaded = client.post(
+        "/api/tracks",
+        headers=auth_headers(guest),
+        data={
+            "title": "Guest Track",
+            "artist": "Guest",
+            "album_id": str(album.id),
+            "composer_ids": [str(guest.id)],
+        },
+        files={"file": ("guest.wav", b"RIFFdata", "audio/wav")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    assert uploaded.json()["composer_ids"] == [guest.id]
+
+    track = factory.track(album=album, submitter=submitter, status="peer_review")
+    db_session.commit()
+
+    assigned = client.post(
+        f"/api/tracks/{track.id}/assign-reviewer",
+        headers=auth_headers(producer),
+        json={"user_ids": [guest.id]},
+    )
+    assert assigned.status_code == 200, assigned.text
+    assert [item["user_id"] for item in assigned.json()] == [guest.id]
 
 
 def test_reassign_reviewer_rejects_non_album_member(client, factory, auth_headers):

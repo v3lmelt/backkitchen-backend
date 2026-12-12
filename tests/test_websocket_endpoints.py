@@ -67,11 +67,10 @@ def test_track_websocket_allows_active_stage_assignment_without_legacy_reviewer(
 
     token = create_access_token(reviewer)
     with websocket_client.websocket_connect(f"/ws/tracks/{track.id}?token={token}") as ws:
-        ws.send_text('{"type":"probe"}')
+        ws.send_text('{"type":"ping"}')
         message = ws.receive_json()
 
-    assert message["type"] == "probe"
-    assert message["track_id"] == track.id
+    assert message == {"type": "pong"}
 
 
 def test_track_websocket_rejects_regular_member_without_track_access(
@@ -110,10 +109,10 @@ def test_track_websocket_allows_existing_track_participants(
     user = {"submitter": submitter, "producer": producer, "mastering": mastering}[participant]
 
     with websocket_client.websocket_connect(f"/ws/tracks/{track.id}?token={create_access_token(user)}") as ws:
-        ws.send_text('{"type":"probe"}')
+        ws.send_text('{"type":"ping"}')
         message = ws.receive_json()
 
-    assert message["track_id"] == track.id
+    assert message == {"type": "pong"}
 
 
 @pytest.mark.parametrize("state", ["revoked", "suspended", "deleted"])
@@ -211,3 +210,115 @@ def test_notification_websocket_logs_unexpected_handshake_errors(
     assert "notification_ws_rejected" in caplog.text
     assert "reason=unexpected_error" in caplog.text
     assert "database unavailable" in caplog.text
+
+
+def test_track_websocket_does_not_relay_forged_client_messages_or_broadcast_pong(
+    websocket_client,
+    factory,
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter])
+    track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=None)
+
+    submitter_url = f"/ws/tracks/{track.id}?token={create_access_token(submitter)}"
+    producer_url = f"/ws/tracks/{track.id}?token={create_access_token(producer)}"
+
+    with (
+        websocket_client.websocket_connect(submitter_url) as ws_sender,
+        websocket_client.websocket_connect(producer_url) as ws_peer,
+    ):
+        assert main.track_manager._total_count == 2
+        ws_sender.send_text('{"type":"track_updated","track_id":999}')
+        ws_sender.send_text('{"type":"discussion_event","event":"created","discussion_id":1}')
+        ws_sender.send_text('{"type":"ping"}')
+        assert ws_sender.receive_json() == {"type": "pong"}
+
+        marker = {"type": "server_marker", "track_id": track.id}
+        websocket_client.portal.call(main.track_manager.broadcast, track.id, marker)
+
+        assert ws_sender.receive_json() == marker
+        assert ws_peer.receive_json() == marker
+
+    assert main.track_manager._total_count == 0
+    assert track.id not in main.track_manager.active_connections
+
+
+def test_track_websocket_ignores_malformed_json_and_binary_frames_without_leaking_slots(
+    websocket_client,
+    factory,
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter])
+    track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=None)
+
+    with websocket_client.websocket_connect(
+        f"/ws/tracks/{track.id}?token={create_access_token(submitter)}"
+    ) as ws:
+        assert main.track_manager._total_count == 1
+        ws.send_text("null")
+        ws.send_text("123")
+        ws.send_text("[1, 2, 3]")
+        ws.send_text("not-valid-json")
+        ws.send_bytes(b"\x00\x01\x02\x03")
+        ws.send_text('{"type":"ping"}')
+        assert ws.receive_json() == {"type": "pong"}
+
+    assert main.track_manager._total_count == 0
+    assert track.id not in main.track_manager.active_connections
+
+
+def test_notification_websocket_handles_ping_malformed_frames_and_cleans_up_slots(
+    websocket_client,
+    factory,
+):
+    user = factory.user(username="notif-heartbeat-user")
+    token = create_access_token(user)
+
+    with websocket_client.websocket_connect(f"/ws/notifications?token={token}") as ws:
+        assert main.notification_manager._total_count == 1
+        ws.send_text("null")
+        ws.send_text("123")
+        ws.send_text("not-valid-json")
+        ws.send_bytes(b"\xff\x00")
+        ws.send_text('{"type":"ping"}')
+        assert ws.receive_json() == {"type": "pong"}
+
+    assert main.notification_manager._total_count == 0
+    assert user.id not in main.notification_manager.active_connections
+
+
+@pytest.mark.parametrize("channel", ["track", "notification"])
+def test_websockets_release_slot_on_unexpected_loop_exception(
+    websocket_client,
+    factory,
+    monkeypatch,
+    channel,
+):
+    producer = factory.user(role="producer")
+    mastering = factory.user(role="mastering_engineer")
+    submitter = factory.user(username="submitter")
+    album = factory.album(producer=producer, mastering_engineer=mastering, members=[submitter])
+    track = factory.track(album=album, submitter=submitter, status="peer_review", peer_reviewer=None)
+
+    async def explode(_websocket):
+        raise RuntimeError("receive loop boom")
+
+    monkeypatch.setattr(main, "_serve_websocket_heartbeat", explode)
+    url = (
+        f"/ws/tracks/{track.id}?token={create_access_token(submitter)}"
+        if channel == "track"
+        else f"/ws/notifications?token={create_access_token(submitter)}"
+    )
+
+    with pytest.raises(RuntimeError, match="receive loop boom"):
+        with websocket_client.websocket_connect(url):
+            pass
+
+    assert main.track_manager._total_count == 0
+    assert main.track_manager.active_connections == {}
+    assert main.notification_manager._total_count == 0
+    assert main.notification_manager.active_connections == {}

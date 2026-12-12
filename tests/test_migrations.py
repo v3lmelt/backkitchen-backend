@@ -13,7 +13,7 @@ PRE_ADMIN_GOVERNANCE_REVISION = "f3a2b1c4d5e6"
 PRE_AUDIT_LOG_REVISION = "f4b5c6d7e8f9"
 PRE_TRACK_DELETE_INTEGRITY_REVISION = "n1o2p3q4r5s6"
 PRE_ASSIGNMENT_DEDUPE_REVISION = "p2q3r4s5t6u7"
-HEAD_REVISION = "a1b2c3d4e5f7"
+HEAD_REVISION = "c5d6e7f8a9b0"
 
 
 def test_advisory_spec_migration_preserves_legacy_workflow_data(tmp_path):
@@ -49,17 +49,21 @@ def _sqlite_url(db_path: Path) -> str:
     return f"sqlite:///{db_path.as_posix()}"
 
 
-def _run_upgrade(db_path: Path) -> subprocess.CompletedProcess[str]:
+def _run_alembic(db_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["AUDIO_MGMT_DATABASE_URL"] = _sqlite_url(db_path)
     return subprocess.run(
-        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        [sys.executable, "-m", "alembic", *args],
         cwd=BACKEND_ROOT,
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def _run_upgrade(db_path: Path) -> subprocess.CompletedProcess[str]:
+    return _run_alembic(db_path, "upgrade", "head")
 
 
 def _create_master_like_schema(db_path: Path, revision: str) -> None:
@@ -470,6 +474,34 @@ def _assert_upgrade_succeeded(db_path: Path) -> None:
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'source_followup_requests'"
         ).fetchone()
         assert source_followup_table == ("source_followup_requests",)
+        album_invite_codes_table = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'album_invite_codes'"
+        ).fetchone()
+        assert album_invite_codes_table == ("album_invite_codes",)
+        album_invite_code_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(album_invite_codes)").fetchall()
+        }
+        assert {
+            "id",
+            "album_id",
+            "code",
+            "role",
+            "join_circle",
+            "created_by",
+            "expires_at",
+            "is_active",
+            "created_at",
+        }.issubset(album_invite_code_columns)
+        album_invite_indexes = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'album_invite_codes'"
+            ).fetchall()
+        }
+        assert {
+            "ix_album_invite_codes_album_id",
+            "ix_album_invite_codes_code",
+        }.issubset(album_invite_indexes)
         source_followup_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(source_followup_requests)").fetchall()
         }
@@ -673,3 +705,143 @@ def test_active_assignment_dedupe_migration_cleans_duplicates_and_preserves_issu
             )
     finally:
         conn.close()
+
+
+def test_drop_peer_review_checklist_upgrade_and_downgrade_restores_schema(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "checklist-downgrade.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE users (id INTEGER NOT NULL PRIMARY KEY);
+            INSERT INTO users (id) VALUES (1);
+            CREATE TABLE circles (
+                id INTEGER NOT NULL PRIMARY KEY,
+                default_checklist_enabled BOOLEAN NOT NULL DEFAULT 0
+            );
+            INSERT INTO circles (id, default_checklist_enabled) VALUES (1, 1);
+            CREATE TABLE albums (
+                id INTEGER NOT NULL PRIMARY KEY,
+                checklist_enabled BOOLEAN NOT NULL DEFAULT 0,
+                checklist_template TEXT
+            );
+            INSERT INTO albums (id, checklist_enabled, checklist_template)
+            VALUES (1, 1, '["Mix"]');
+            CREATE TABLE tracks (id INTEGER NOT NULL PRIMARY KEY);
+            INSERT INTO tracks (id) VALUES (1);
+            CREATE TABLE track_source_versions (id INTEGER NOT NULL PRIMARY KEY);
+            INSERT INTO track_source_versions (id) VALUES (1);
+            CREATE TABLE checklist_items (
+                id INTEGER NOT NULL PRIMARY KEY,
+                track_id INTEGER NOT NULL REFERENCES tracks(id),
+                reviewer_id INTEGER NOT NULL REFERENCES users(id),
+                workflow_cycle INTEGER NOT NULL DEFAULT 1,
+                source_version_id INTEGER REFERENCES track_source_versions(id),
+                label VARCHAR(100) NOT NULL,
+                passed BOOLEAN NOT NULL,
+                note TEXT,
+                created_at DATETIME NOT NULL
+            );
+            CREATE INDEX ix_checklist_items_id ON checklist_items (id);
+            INSERT INTO checklist_items (
+                id, track_id, reviewer_id, workflow_cycle, source_version_id,
+                label, passed, note, created_at
+            ) VALUES (1, 1, 1, 1, 1, 'Mix', 1, NULL, '2026-11-27 00:00:00');
+            CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL);
+            INSERT INTO alembic_version (version_num) VALUES ('merge20260919');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    up = _run_alembic(db_path, "upgrade", "a1b2c3d4e5f7")
+    assert up.returncode == 0, f"{up.stdout}\n{up.stderr}"
+
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            "a1b2c3d4e5f7",
+        )
+        assert conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'checklist_items'"
+        ).fetchone() is None
+    finally:
+        conn.close()
+
+    down = _run_alembic(db_path, "downgrade", "merge20260919")
+    assert down.returncode == 0, f"{down.stdout}\n{down.stderr}"
+
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            "merge20260919",
+        )
+        columns = {
+            row[1]: {"type": row[2], "notnull": row[3], "default": row[4]}
+            for row in conn.execute("PRAGMA table_info(checklist_items)").fetchall()
+        }
+        assert "created_at" in columns
+        assert columns["created_at"]["notnull"] == 1
+        assert columns["created_at"]["default"] == "CURRENT_TIMESTAMP"
+
+        index_names = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'checklist_items'"
+            ).fetchall()
+        }
+        assert "ix_checklist_items_id" in index_names
+        assert "ix_checklist_items_track_id" in index_names
+        assert "ix_checklist_items_source_version_id" in index_names
+
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            """
+            INSERT INTO checklist_items (track_id, reviewer_id, label, passed)
+            VALUES (1, 1, 'Levels', 1)
+            """
+        )
+        created_at = conn.execute(
+            "SELECT created_at FROM checklist_items WHERE label = 'Levels'"
+        ).fetchone()[0]
+        assert created_at is not None
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        conn.close()
+
+
+def test_alembic_env_sets_sqlite_busy_timeout(tmp_path: Path) -> None:
+    db_path = tmp_path / "busy-timeout.db"
+    script = """
+import sqlalchemy as sa
+from alembic import command, context
+from alembic.config import Config
+
+observed = []
+orig_configure = context.configure
+
+def spy_configure(*args, **kwargs):
+    conn = kwargs.get("connection")
+    if conn is not None:
+        observed.append(conn.execute(sa.text("PRAGMA busy_timeout")).scalar())
+    return orig_configure(*args, **kwargs)
+
+context.configure = spy_configure
+cfg = Config("alembic.ini")
+command.current(cfg)
+assert observed == [15000], f"Expected busy_timeout=15000, got {observed}"
+"""
+    env = os.environ.copy()
+    env["AUDIO_MGMT_DATABASE_URL"] = _sqlite_url(db_path)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=BACKEND_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"

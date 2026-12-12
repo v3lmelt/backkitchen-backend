@@ -59,6 +59,7 @@ from app.services.track_queries import (
     next_issue_local_number,
     track_composer_actor_ids_for_notify,
     track_composer_actor_ordered_ids,
+    track_composer_ids,
 )
 from app.track_permissions import (
     ensure_track_visibility,
@@ -152,62 +153,16 @@ def _infer_issue_phase_for_track(track: Track, album: Album) -> str:
     return infer_issue_phase_for_step(step)
 
 
-def _resolve_step_assignee_id(step, track: Track, album: Album) -> int | None:
-    if step.assignee_user_id:
-        return step.assignee_user_id
-    if step.assignee_role == "producer":
-        return album.producer_id
-    if step.assignee_role == "mastering_engineer":
-        return album.mastering_engineer_id
-    if step.assignee_role == "submitter":
-        return track.submitter_id
-    if step.assignee_role == "peer_reviewer":
-        return track.peer_reviewer_id
-    if step.assignee_role.startswith("member:"):
-        try:
-            return int(step.assignee_role.split(":", 1)[1])
-        except (ValueError, IndexError):
-            return None
-    return None
-
-
-def _effective_issue_phase(issue: Issue, track: Track, album: Album) -> str:
-    """Normalize canonical issue phases to the active workflow step."""
-    phase = issue.phase
-    if phase in {IssuePhase.PEER.value, IssuePhase.PRODUCER.value, IssuePhase.MASTERING.value, IssuePhase.FINAL_REVIEW.value}:
-        config = parse_workflow_config(album)
-        step = get_current_step(config, track)
-        return infer_issue_phase_for_step(step) if step else phase
-    return phase
-
-
-def _phase_reviewer_id(issue: Issue, track: Track, album: Album) -> int | None:
-    """Return a fallback reviewer user-id for the issue's phase."""
-    phase = _effective_issue_phase(issue, track, album)
-
-    config = parse_workflow_config(album)
-    step = get_current_step(config, track)
-    if step and infer_issue_phase_for_step(step) == phase:
-        return _resolve_step_assignee_id(step, track, album)
-
-    if phase == IssuePhase.PEER:
-        return track.peer_reviewer_id
-    if phase in (IssuePhase.PRODUCER, IssuePhase.FINAL_REVIEW):
-        return album.producer_id
-    if phase == IssuePhase.MASTERING:
-        return album.mastering_engineer_id
-    return None
-
-
 def _phase_reviewer_ids(issue: Issue, track: Track, album: Album, db: Session) -> set[int]:
-    """Return all reviewer user IDs for the issue's phase.
+    """Return all reviewer user IDs for the issue's own phase.
 
-    StageAssignment is the source of truth for multi-review phases. Match both
-    canonical phases (``peer``) and step IDs (``peer_review``) so historical
-    issue permissions keep following the assigned review group even after the
-    track has moved to a later step.
+    Permissions are strictly resolved from ``issue.phase`` — never from the
+    track's current workflow step — and exclude ``revision`` steps so entering
+    a submitter revision step never grants reviewer or content-edit rights.
+    StageAssignment is the source of truth for review steps; non-review phases
+    resolve from album/step role metadata.
     """
-    phase = issue.phase
+    phase = issue.phase.value if isinstance(issue.phase, IssuePhase) else str(issue.phase)
     phase_aliases = {phase}
     if phase in {IssuePhase.PEER.value, "peer_review"}:
         phase_aliases.update({IssuePhase.PEER.value, "peer_review"})
@@ -219,18 +174,23 @@ def _phase_reviewer_ids(issue: Issue, track: Track, album: Album, db: Session) -
         phase_aliases.add("final_review")
 
     config = parse_workflow_config(album)
-    matching_stage_ids = [
-        step.id
+    matching_steps = [
+        step
         for step in get_steps(config)
-        if step.type == "review"
+        if step.type != "revision"
         and (step.id in phase_aliases or infer_issue_phase_for_step(step) in phase_aliases)
     ]
-    if matching_stage_ids:
+
+    # 1. Review steps: engaged StageAssignment rows are the source of truth.
+    matching_review_stage_ids = [step.id for step in matching_steps if step.type == "review"]
+    if not matching_review_stage_ids and not matching_steps and phase in {IssuePhase.PEER.value, "peer_review"}:
+        matching_review_stage_ids = ["peer_review"]
+    if matching_review_stage_ids:
         reviewer_ids = set(
             db.scalars(
                 select(StageAssignment.user_id).where(
                     StageAssignment.track_id == track.id,
-                    StageAssignment.stage_id.in_(matching_stage_ids),
+                    StageAssignment.stage_id.in_(matching_review_stage_ids),
                     engaged_assignment_status_clause(),
                 )
             ).all()
@@ -238,13 +198,66 @@ def _phase_reviewer_ids(issue: Issue, track: Track, album: Album, db: Session) -
         if reviewer_ids:
             return reviewer_ids
 
-    fallback = _phase_reviewer_id(issue, track, album)
-    if fallback is not None:
-        phase = _effective_issue_phase(issue, track, album)
-        if phase in {IssuePhase.PRODUCER.value, IssuePhase.FINAL_REVIEW.value, "producer_gate", "final_review"}:
-            return album_manager_user_ids(db, album)
-        return {fallback}
-    return set()
+    composer_ids = track_composer_ids(track, db)
+    if not composer_ids and track.submitter_id is not None and not track.external_submitter_name:
+        composer_ids = {track.submitter_id}
+
+    explicit_assignees = {
+        step.assignee_user_id
+        for step in matching_steps
+        if step.assignee_user_id is not None and step.assignee_user_id not in composer_ids
+    }
+
+    # 2. Producer / final_review phases or matching producer approval steps.
+    if phase in {
+        IssuePhase.PRODUCER.value,
+        "producer_gate",
+        IssuePhase.FINAL_REVIEW.value,
+        "final_review",
+    } or any(step.type == "approval" and step.assignee_role == "producer" for step in matching_steps):
+        ids = set(album_manager_user_ids(db, album))
+        ids.update(explicit_assignees)
+        ids.discard(None)
+        return ids
+
+    # 3. Mastering phase.
+    if phase == IssuePhase.MASTERING.value:
+        ids = set(explicit_assignees)
+        if album.mastering_engineer_id is not None:
+            ids.add(album.mastering_engineer_id)
+        ids.discard(None)
+        return ids
+
+    # 4. Legacy peer fallback without StageAssignment rows.
+    if phase in {IssuePhase.PEER.value, "peer_review"}:
+        ids = set(explicit_assignees)
+        if track.peer_reviewer_id is not None:
+            ids.add(track.peer_reviewer_id)
+        ids.discard(None)
+        return ids
+
+    # 5. Custom non-revision step IDs stored directly in issue.phase.
+    ids: set[int] = set()
+    for step in matching_steps:
+        if step.assignee_user_id is not None:
+            if step.assignee_user_id not in composer_ids:
+                ids.add(step.assignee_user_id)
+            continue
+        if step.assignee_role == "producer":
+            ids.update(album_manager_user_ids(db, album))
+        elif step.assignee_role == "mastering_engineer" and album.mastering_engineer_id is not None:
+            ids.add(album.mastering_engineer_id)
+        elif step.assignee_role == "peer_reviewer" and track.peer_reviewer_id is not None:
+            ids.add(track.peer_reviewer_id)
+        elif step.assignee_role.startswith("member:"):
+            try:
+                uid = int(step.assignee_role.split(":", 1)[1])
+            except (ValueError, IndexError):
+                uid = None
+            if uid is not None and uid not in composer_ids:
+                ids.add(uid)
+    ids.discard(None)
+    return ids
 
 
 def _status_handler_ids(issue: Issue, track: Track, album: Album, db: Session) -> set[int]:
@@ -1319,11 +1332,13 @@ def request_comment_audio_upload(
         ext = Path(f.filename).suffix.lower()
         if ext not in ALLOWED_AUDIO_EXTENSIONS:
             raise HTTPException(status_code=422, detail=f"Unsupported audio format: {ext}")
+        if f.file_size <= 0:
+            raise HTTPException(status_code=422, detail="File size must be positive.")
         if f.file_size > MAX_AUDIO_UPLOAD_SIZE:
             raise HTTPException(status_code=413, detail=f"File too large. Maximum size is {MAX_AUDIO_UPLOAD_SIZE // (1024 * 1024)} MB.")
 
         object_key = make_object_key(f"comments/{issue_id}", 0, f.filename)
-        upload_url = generate_upload_url(object_key, f.content_type)
+        upload_url = generate_upload_url(object_key, f.content_type, content_length=f.file_size)
         uploads.append(PresignedUploadResponse(
             upload_url=upload_url,
             object_key=object_key,

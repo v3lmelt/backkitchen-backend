@@ -355,6 +355,7 @@ def build_track_read(
         is_proxy_submission=False if anonymize else bool(external_names and track.proxy_uploader_id),
         created_at=track.created_at,
         updated_at=track.updated_at,
+        archived_at=track.archived_at,
         issue_count=len(visible_issues),
         open_issue_count=open_issue_count,
         submitter=(

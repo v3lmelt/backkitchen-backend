@@ -42,8 +42,8 @@ AUDIO_MIME_MAP = {
 
 
 def verify_r2_audio_keys(object_keys: list[str], *, expected_prefix: str | None = None) -> None:
-    """Validate that R2 object keys exist (and match ``expected_prefix`` when given)."""
-    from app.services.r2 import object_exists
+    """Validate that R2 object keys exist, fit size limits, and match ``expected_prefix`` when given."""
+    from app.services.r2 import delete_object, get_object_size
 
     normalized_prefix = None
     if expected_prefix is not None:
@@ -53,8 +53,18 @@ def verify_r2_audio_keys(object_keys: list[str], *, expected_prefix: str | None 
         normalized_key = key.strip("/")
         if normalized_prefix and not normalized_key.startswith(normalized_prefix):
             raise HTTPException(status_code=400, detail=f"Upload key does not match the expected target: {key}")
-        if not object_exists(normalized_key):
+        size = get_object_size(normalized_key)
+        if size is None:
             raise HTTPException(status_code=400, detail=f"Upload not found in R2: {key}")
+        if size <= 0:
+            delete_object(normalized_key)
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        if size > MAX_AUDIO_UPLOAD_SIZE:
+            delete_object(normalized_key)
+            raise HTTPException(
+                status_code=413,
+                detail=f"File too large. Maximum size is {MAX_AUDIO_UPLOAD_SIZE // (1024 * 1024)} MB.",
+            )
 
 
 def parse_r2_audio_key_list(

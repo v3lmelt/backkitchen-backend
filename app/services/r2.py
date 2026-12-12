@@ -45,17 +45,24 @@ def generate_download_url(object_key: str) -> str:
     )
 
 
-def generate_upload_url(object_key: str, content_type: str) -> str:
+def generate_upload_url(
+    object_key: str,
+    content_type: str,
+    content_length: int | None = None,
+) -> str:
     """Generate a presigned PUT URL for direct client upload to R2."""
     client = get_r2_client()
+    params: dict[str, str | int] = {
+        "Bucket": settings.R2_BUCKET_NAME,
+        "Key": object_key,
+        "ContentType": content_type,
+        "CacheControl": _R2_CACHE_CONTROL,
+    }
+    if content_length is not None:
+        params["ContentLength"] = content_length
     return client.generate_presigned_url(
         "put_object",
-        Params={
-            "Bucket": settings.R2_BUCKET_NAME,
-            "Key": object_key,
-            "ContentType": content_type,
-            "CacheControl": _R2_CACHE_CONTROL,
-        },
+        Params=params,
         ExpiresIn=settings.R2_PRESIGNED_UPLOAD_EXPIRY,
     )
 
